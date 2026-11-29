@@ -769,4 +769,43 @@ def run_algo():
 
 
 if __name__ == "__main__":
-    run_algo()
+    run_algo()def send_previous_day_summary(client: SmartConnect):
+    df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
+    if df_15m.empty:
+        send_tg("Previous Day Data Check: Candle data nahi mila.")
+        return
+
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str].copy()
+
+    if prev_df.empty:
+        send_tg("Previous Day Data Check: Pichle din ka data available nahi hai.")
+        return
+
+    prev_df["day_str"] = prev_df["timestamp"].dt.strftime("%Y-%m-%d")
+    last_day = prev_df["day_str"].iloc[-1]
+    day_candles = prev_df[prev_df["day_str"] == last_day]
+
+    day_open = float(day_candles.iloc[0]["open"])
+    day_high = float(day_candles["high"].max())
+    day_low = float(day_candles["low"].min())
+    day_close = float(day_candles.iloc[-1]["close"])
+
+    chg_pts = day_close - day_open
+    chg_pct = (chg_pts / day_open) * 100.0 if day_open > 0 else 0.0
+
+    if abs(chg_pct) < 0.25:
+        trend_tag = "SIDEWAYS"
+    elif chg_pct >= 0.25:
+        trend_tag = "UP"
+    else:
+        trend_tag = "DOWN"
+
+    msg = (
+        f"Nifty Previous Day Summary ({last_day})\n"
+        f"Trend: {trend_tag} ({chg_pts:+.1f} pts | {chg_pct:+.2f}%)\n"
+        f"Open: {day_open:.2f} | High: {day_high:.2f}\n"
+        f"Low: {day_low:.2f} | Close: {day_close:.2f}"
+    )
+    send_tg(msg)
