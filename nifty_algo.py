@@ -29,6 +29,7 @@ LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi order book / alert sh
 TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book.csv mein bhi likhega
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
+EXIT_AFTER_MARKET_CLOSE = True        # True = Weekend ya market close ke baad open trade na ho toh clean exit
 
 ORDERS_BOOK_FILE = "orders_book.csv"
 TRADES_BOOK_FILE = "trades_book.csv"
@@ -46,6 +47,7 @@ FALLBACK_ITM_OFFSET = 100
 # Timing Rules
 ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
 SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
+MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
 MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
 
 # Opening & Spike Rules
@@ -583,11 +585,19 @@ def run_algo():
     while True:
         now = datetime.now(IST)
         m_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
-        m_close = now.replace(hour=15, minute=25, second=0, microsecond=0)
+        m_close = now.replace(hour=MARKET_CLOSE_TIME[0], minute=MARKET_CLOSE_TIME[1], second=0, microsecond=0)
         entry_after = now.replace(hour=ENTRY_START_TIME[0], minute=ENTRY_START_TIME[1], second=0, microsecond=0)
         sq_off_dt = now.replace(hour=SQUARE_OFF_TIME[0], minute=SQUARE_OFF_TIME[1], second=0, microsecond=0)
 
-        if now.weekday() >= 5 or not (m_open <= now <= m_close):
+        is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
+        if is_closed:
+            if EXIT_AFTER_MARKET_CLOSE and trade is None:
+                exit_msg = (
+                    f"Nifty Auto ITM Algo Exited Cleanly ({now.strftime('%Y-%m-%d %H:%M:%S')}) | "
+                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | Day PnL: Rs {day_pnl:.2f}"
+                )
+                logger.info(exit_msg)
+                break
             logger.info(f"Market closed ({now.strftime('%Y-%m-%d %H:%M:%S')}).")
             time.sleep(60)
             continue
