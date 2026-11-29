@@ -30,6 +30,7 @@ TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_b
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
 EXIT_AFTER_MARKET_CLOSE = True        # True = Weekend ya market close ke baad open trade na ho toh clean exit
+COOLDOWN_MINUTES = 12                 # Trade exit/entry ke baad repeat entry rokne ka cooldown
 
 ORDERS_BOOK_FILE = "orders_book.csv"
 TRADES_BOOK_FILE = "trades_book.csv"
@@ -51,8 +52,9 @@ MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
 MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
 
 # Opening & Spike Rules
-FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open (No trade)
-PULLBACK_EMA_TOL_PCT = 0.25           # Distance tolerance near 21 EMA / prev_close
+FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open
+ALLOW_FLAT_OPEN_WITH_CONFIRM = True   # True => Flat open par bhi 15m + RSI confirmation se trade allowed
+PULLBACK_EMA_TOL_PCT = 0.30           # Distance tolerance near 21 EMA / prev_close
 MAX_CANDLE_RANGE_PCT = 0.75           # Avoid sudden wide spike candles
 SIGNAL_TIMEFRAME = "FIVE_MINUTE"      # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
 
@@ -69,9 +71,11 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.90
 PCR_PE_MAX = 1.10
 
-# Per-Trade Risk / Reward (%)
+# Per-Trade Risk / Reward & Breakeven (%)
 SL_PCT = 0.075                        # 7.5% Stop Loss on premium
 TARGET_PCT = 0.215                    # 21.50% Target on premium
+BREAKEVEN_TRIGGER_PCT = 0.09          # +9% gain par SL entry price (breakeven) par shift hoga
+EXIT_ON_MACRO_FLIP = True             # 15m macro trend opposite hone par exit
 
 # Daily Risk & Circuit Breakers
 MAX_DAILY_TRADES = 4
@@ -328,6 +332,20 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
+    if df_15m.empty or len(df_15m) < 25:
+        return "NEUTRAL"
+    ind_15m = add_indicators(df_15m)
+    last_15m = ind_15m.iloc[-1]
+    ema9_15m = float(last_15m["ema_9"])
+    ema21_15m = float(last_15m["ema_21"])
+    if ema9_15m > ema21_15m:
+        return "BULLISH"
+    if ema9_15m < ema21_15m:
+        return "BEARISH"
+    return "NEUTRAL"
+
+
 def classify_opening_and_prev_close(df_15m: pd.DataFrame, now_ist: datetime):
     today_str = now_ist.strftime("%Y-%m-%d")
     today_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") == today_str]
@@ -362,20 +380,10 @@ def evaluate_entry_conditions(
     if not (VIX_MIN <= vix <= VIX_MAX):
         return None, f"VIX {vix:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
 
-    ind_15m = add_indicators(df_15m)
-    last_15m = ind_15m.iloc[-1]
-    ema9_15m = float(last_15m["ema_9"])
-    ema21_15m = float(last_15m["ema_21"])
-
-    if ema9_15m > ema21_15m:
-        macro_15m = "BULLISH"
-    elif ema9_15m < ema21_15m:
-        macro_15m = "BEARISH"
-    else:
-        macro_15m = "NEUTRAL"
-
+    macro_15m = get_macro_trend_15m(df_15m)
     open_type, prev_close, day_open = classify_opening_and_prev_close(df_15m, now_ist)
-    if open_type == "FLAT":
+
+    if open_type == "FLAT" and not ALLOW_FLAT_OPEN_WITH_CONFIRM:
         return None, f"FLAT OPEN ({day_open:.1f} vs prev close {prev_close:.1f}) -> NO TRADE"
     if open_type == "UNKNOWN" or prev_close is None:
         return None, "Prev close / opening data unavailable"
@@ -408,15 +416,19 @@ def evaluate_entry_conditions(
 
     bull_cross = (prev_ema9 <= prev_ema21) and (ema9 > ema21)
     bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
+    bull_aligned = (ema9 > ema21) and (spot > ema9)
+    bear_aligned = (ema9 < ema21) and (spot < ema9)
 
-    if macro_15m == "BULLISH" and bull_cross and rsi_val >= RSI_CE_MIN:
-        return "CE", f"CE Signal | {loc_desc} | 15m:BULLISH | 9x21 CrossUp | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+    if macro_15m == "BULLISH" and (bull_cross or bull_aligned) and rsi_val >= RSI_CE_MIN:
+        mode_trig = "9x21 CrossUp" if bull_cross else "9/21 Trend+Pullback"
+        return "CE", f"CE Signal | {loc_desc} | 15m:BULLISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
 
-    if macro_15m == "BEARISH" and bear_cross and rsi_val <= RSI_PE_MAX:
-        return "PE", f"PE Signal | {loc_desc} | 15m:BEARISH | 9x21 CrossDn | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+    if macro_15m == "BEARISH" and (bear_cross or bear_aligned) and rsi_val <= RSI_PE_MAX:
+        mode_trig = "9x21 CrossDn" if bear_cross else "9/21 Trend+Pullback"
+        return "PE", f"PE Signal | {loc_desc} | 15m:BEARISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
 
     return None, (
-        f"Scan | Open:{open_type} Spot:{spot:.1f} 21EMA:{ema21:.1f} | "
+        f"Scan | Open:{open_type} Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | "
         f"15m:{macro_15m} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
     )
 
@@ -435,6 +447,7 @@ class ActiveOptionTrade:
         self.entry_time = datetime.now(IST)
         self.sl_price = round(entry_price * (1.0 - SL_PCT), 2)
         self.target_price = round(entry_price * (1.0 + TARGET_PCT), 2)
+        self.breakeven_moved = False
 
 
 def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float) -> float:
@@ -567,13 +580,14 @@ def run_algo():
         f"Nifty Auto ITM Algo Started\n"
         f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
-        f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | Timeout: {MAX_HOLD_MINUTES}m"
+        f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | BE: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
     client = connect_smartapi()
     nifty_df = load_nifty_options_master()
 
     trade: ActiveOptionTrade | None = None
+    last_trade_dt: datetime | None = None
     trades_today = 0
     consec_losses = 0
     consec_wins = 0
@@ -606,20 +620,38 @@ def run_algo():
             df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
             df_sig = fetch_candles(client, NIFTY_SPOT_TOKEN, SIGNAL_TIMEFRAME, days=5)
             vix = get_india_vix(client)
+            macro_15m = get_macro_trend_15m(df_15m)
 
             if trade is not None:
                 ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
                 elapsed_mins = (now - trade.entry_time).total_seconds() / 60.0
+                gain_pct = ((ltp - trade.entry_price) / trade.entry_price) if trade.entry_price > 0 else 0.0
+
+                if not trade.breakeven_moved and gain_pct >= BREAKEVEN_TRIGGER_PCT:
+                    trade.sl_price = max(trade.sl_price, round(trade.entry_price, 2))
+                    trade.breakeven_moved = True
+                    send_tg(f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} (LTP: {ltp:.2f})")
+
+                macro_flipped = (
+                    EXIT_ON_MACRO_FLIP
+                    and (
+                        (trade.side == "CE" and macro_15m == "BEARISH")
+                        or (trade.side == "PE" and macro_15m == "BULLISH")
+                    )
+                )
 
                 exit_reason = None
                 outcome = "FLAT"
 
                 if ltp <= trade.sl_price:
-                    exit_reason = f"SL Hit ({ltp:.2f} <= {trade.sl_price:.2f})"
-                    outcome = "LOSS"
+                    exit_reason = ("Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit") + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
+                    outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
                 elif ltp >= trade.target_price:
                     exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
                     outcome = "WIN"
+                elif macro_flipped:
+                    exit_reason = f"15m Macro Flipped to {macro_15m}"
+                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
                 elif elapsed_mins >= MAX_HOLD_MINUTES:
                     exit_reason = f"45-Min Timeout ({elapsed_mins:.1f}m)"
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
@@ -662,14 +694,23 @@ def run_algo():
                         f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
                     )
                     trade = None
+                    last_trade_dt = now
 
             else:
+                cooldown_rem = (
+                    (COOLDOWN_MINUTES * 60.0 - (now - last_trade_dt).total_seconds()) / 60.0
+                    if last_trade_dt is not None
+                    else 0.0
+                )
+
                 if halted_reason:
                     last_status = f"HALTED ({halted_reason})"
                 elif now < entry_after:
                     last_status = f"Waiting till {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} AM"
                 elif now >= sq_off_dt:
                     last_status = "Past 03:10 PM square-off cutoff"
+                elif cooldown_rem > 0:
+                    last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
                 elif trades_today >= MAX_DAILY_TRADES:
                     halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
                     last_status = halted_reason
@@ -697,6 +738,7 @@ def run_algo():
                                 )
                                 if accepted:
                                     trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
+                                    last_trade_dt = now
                                     trades_today += 1
                                     send_tg(
                                         f"ENTRY ({side}) {sym} [{status_tag}]\n"
