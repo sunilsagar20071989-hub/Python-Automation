@@ -246,6 +246,48 @@ def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5
     return df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
 
 
+def send_previous_day_summary(client: SmartConnect):
+    df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
+    if df_15m.empty:
+        send_tg("Previous Day Data Check: Candle data nahi mila.")
+        return
+
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str].copy()
+
+    if prev_df.empty:
+        send_tg("Previous Day Data Check: Pichle din ka data available nahi hai.")
+        return
+
+    prev_df["day_str"] = prev_df["timestamp"].dt.strftime("%Y-%m-%d")
+    last_day = prev_df["day_str"].iloc[-1]
+    day_candles = prev_df[prev_df["day_str"] == last_day]
+
+    day_open = float(day_candles.iloc[0]["open"])
+    day_high = float(day_candles["high"].max())
+    day_low = float(day_candles["low"].min())
+    day_close = float(day_candles.iloc[-1]["close"])
+
+    chg_pts = day_close - day_open
+    chg_pct = (chg_pts / day_open) * 100.0 if day_open > 0 else 0.0
+
+    if abs(chg_pct) < 0.25:
+        trend_tag = "SIDEWAYS"
+    elif chg_pct >= 0.25:
+        trend_tag = "UP"
+    else:
+        trend_tag = "DOWN"
+
+    msg = (
+        f"Nifty Previous Day Summary ({last_day})\n"
+        f"Trend: {trend_tag} ({chg_pts:+.1f} pts | {chg_pct:+.2f}%)\n"
+        f"Open: {day_open:.2f} | High: {day_high:.2f}\n"
+        f"Low: {day_low:.2f} | Close: {day_close:.2f}"
+    )
+    send_tg(msg)
+
+
 def get_india_vix(client: SmartConnect) -> float:
     try:
         q = client.ltpData(NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
@@ -584,6 +626,7 @@ def run_algo():
     )
 
     client = connect_smartapi()
+    send_previous_day_summary(client)
     nifty_df = load_nifty_options_master()
 
     trade: ActiveOptionTrade | None = None
@@ -635,177 +678,4 @@ def run_algo():
                 macro_flipped = (
                     EXIT_ON_MACRO_FLIP
                     and (
-                        (trade.side == "CE" and macro_15m == "BEARISH")
-                        or (trade.side == "PE" and macro_15m == "BULLISH")
-                    )
-                )
-
-                exit_reason = None
-                outcome = "FLAT"
-
-                if ltp <= trade.sl_price:
-                    exit_reason = ("Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit") + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
-                    outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
-                elif ltp >= trade.target_price:
-                    exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
-                    outcome = "WIN"
-                elif macro_flipped:
-                    exit_reason = f"15m Macro Flipped to {macro_15m}"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-                elif elapsed_mins >= MAX_HOLD_MINUTES:
-                    exit_reason = f"45-Min Timeout ({elapsed_mins:.1f}m)"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-                elif now >= sq_off_dt:
-                    exit_reason = "03:10 PM Square-off"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-
-                if exit_reason:
-                    pnl = (ltp - trade.entry_price) * trade.qty
-                    day_pnl += pnl
-
-                    if outcome == "LOSS":
-                        consec_losses += 1
-                        consec_wins = 0
-                    elif outcome == "WIN":
-                        consec_wins += 1
-                        consec_losses = 0
-
-                    if consec_losses >= MAX_CONSECUTIVE_LOSSES:
-                        halted_reason = f"Circuit Breaker: {consec_losses} consecutive SL hits"
-                    elif consec_wins >= MAX_CONSECUTIVE_WINS:
-                        halted_reason = f"Circuit Breaker: {consec_wins} consecutive wins"
-                    elif trades_today >= MAX_DAILY_TRADES:
-                        halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
-
-                    record_order_book(
-                        now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
-                        status=f"RECORDED_{trade.mode_tag}", notes=exit_reason
-                    )
-                    record_trade_book(
-                        trade.entry_time, now, trade.symbol, trade.side, trade.qty,
-                        trade.entry_price, ltp, pnl, exit_reason, trade.mode_tag
-                    )
-
-                    send_tg(
-                        f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
-                        f"Reason: {exit_reason}\n"
-                        f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
-                        f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
-                        f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
-                    )
-                    trade = None
-                    last_trade_dt = now
-
-            else:
-                cooldown_rem = (
-                    (COOLDOWN_MINUTES * 60.0 - (now - last_trade_dt).total_seconds()) / 60.0
-                    if last_trade_dt is not None
-                    else 0.0
-                )
-
-                if halted_reason:
-                    last_status = f"HALTED ({halted_reason})"
-                elif now < entry_after:
-                    last_status = f"Waiting till {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} AM"
-                elif now >= sq_off_dt:
-                    last_status = "Past 03:10 PM square-off cutoff"
-                elif cooldown_rem > 0:
-                    last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
-                elif trades_today >= MAX_DAILY_TRADES:
-                    halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
-                    last_status = halted_reason
-                else:
-                    side, reason = evaluate_entry_conditions(df_15m, df_sig, vix, now)
-                    last_status = reason
-
-                    if side in ("CE", "PE"):
-                        oi_ok, oi_info = check_oi_and_pcr(client, side)
-                        if not oi_ok:
-                            last_status = f"{side} rejected by {oi_info}"
-                        else:
-                            spot = float(df_sig.iloc[-1]["close"])
-                            contract = select_itm_060_contract(nifty_df, spot, side)
-                            if not contract:
-                                send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
-                            else:
-                                sym = contract["symbol"]
-                                tok = str(contract["token"])
-                                fallback_prem = 165.0 if side == "CE" else 160.0
-                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
-
-                                accepted, status_tag = submit_order_with_book_tracking(
-                                    client, now, sym, tok, side, entry_prem, qty, reason, oi_info
-                                )
-                                if accepted:
-                                    trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
-                                    last_trade_dt = now
-                                    trades_today += 1
-                                    send_tg(
-                                        f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                        f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
-                                        f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
-                                        f"{reason} | {oi_info}"
-                                    )
-                                elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
-
-            logger.info(last_status)
-
-            if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
-                pos_str = f"{trade.symbol} @{trade.entry_price:.2f} [{trade.mode_tag}]" if trade else "FLAT"
-                send_tg(
-                    f"Heartbeat ({now.strftime('%H:%M')}) | {pos_str} | "
-                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | PnL: Rs {day_pnl:.2f}\n"
-                    f"{last_status}"
-                )
-                last_hb = now
-
-        except Exception as exc:
-            err_msg = f"Algo error: {exc}"
-            logger.exception(err_msg)
-            send_tg(err_msg)
-
-        time.sleep(SCAN_INTERVAL_SEC)
-
-
-if __name__ == "__main__":
-    run_algo()def send_previous_day_summary(client: SmartConnect):
-    df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
-    if df_15m.empty:
-        send_tg("Previous Day Data Check: Candle data nahi mila.")
-        return
-
-    now_ist = datetime.now(IST)
-    today_str = now_ist.strftime("%Y-%m-%d")
-    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str].copy()
-
-    if prev_df.empty:
-        send_tg("Previous Day Data Check: Pichle din ka data available nahi hai.")
-        return
-
-    prev_df["day_str"] = prev_df["timestamp"].dt.strftime("%Y-%m-%d")
-    last_day = prev_df["day_str"].iloc[-1]
-    day_candles = prev_df[prev_df["day_str"] == last_day]
-
-    day_open = float(day_candles.iloc[0]["open"])
-    day_high = float(day_candles["high"].max())
-    day_low = float(day_candles["low"].min())
-    day_close = float(day_candles.iloc[-1]["close"])
-
-    chg_pts = day_close - day_open
-    chg_pct = (chg_pts / day_open) * 100.0 if day_open > 0 else 0.0
-
-    if abs(chg_pct) < 0.25:
-        trend_tag = "SIDEWAYS"
-    elif chg_pct >= 0.25:
-        trend_tag = "UP"
-    else:
-        trend_tag = "DOWN"
-
-    msg = (
-        f"Nifty Previous Day Summary ({last_day})\n"
-        f"Trend: {trend_tag} ({chg_pts:+.1f} pts | {chg_pct:+.2f}%)\n"
-        f"Open: {day_open:.2f} | High: {day_high:.2f}\n"
-        f"Low: {day_low:.2f} | Close: {day_close:.2f}"
-    )
-    send_tg(msg)
+                        (trade
