@@ -1,31 +1,31 @@
-name: Run Python Automation Scripts
+name: Nifty Algo Automation
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 3 * * 1-5' # 08:45 AM IST (Mon-Fri)
+    - cron: '15 3 * * 1-5'
 
 permissions:
   contents: write
 
 jobs:
-  run-automation:
+  run-nifty-algo:
     runs-on: ubuntu-latest
 
     env:
-      ANGEL_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
-      ANGEL_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
-      ANGEL_MPIN: ${{ secrets.SMARTAPI_PIN }}
-      ANGEL_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
-      SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
-      SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
-      SMARTAPI_PIN: ${{ secrets.SMARTAPI_PIN }}
-      SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
+      ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY || secrets.SMARTAPI_API_KEY }}
+      ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE || secrets.SMARTAPI_CLIENT_CODE }}
+      ANGEL_MPIN: ${{ secrets.ANGEL_MPIN || secrets.SMARTAPI_PIN }}
+      ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET || secrets.SMARTAPI_TOTP_SECRET }}
+      SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY || secrets.ANGEL_API_KEY }}
+      SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE || secrets.ANGEL_CLIENT_CODE }}
+      SMARTAPI_PIN: ${{ secrets.SMARTAPI_PIN || secrets.ANGEL_MPIN }}
+      SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET || secrets.ANGEL_TOTP_SECRET }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
     steps:
-      - name: Check out repo code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -36,21 +36,15 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests pandas pyTelegramBotAPI smartapi-python pyotp ta logzero pytz
+          pip install smartapi-python pyotp pandas requests pyTelegramBotAPI pytz ta logzero
 
       - name: Clean Non-Breaking Spaces
         run: |
           python -c "import glob; [open(p, 'w', encoding='utf-8').write(open(p, encoding='utf-8', errors='ignore').read().replace('\u00a0', ' ')) for p in glob.glob('*.py')]"
 
-      - name: Execute Automation Scripts
+      - name: Execute Nifty Algo Script
         run: |
-          python -u advanced_stock_screener.py || true
-          python -u backtest.py || true
-          python -u fetch_trades.py || true
-          python -u fno_option_15min_screener.py || true
-          python -u nifty_algo.py || true
-          python -u nifty_algo_paper.py || true
-          python -u nifty_stock_fno_master_screener.py || true
+          python -u nifty_algo.py
 
       - name: Save Order & Trade Books (If Generated)
         if: always()
@@ -60,6 +54,6 @@ jobs:
           git pull --rebase origin main || true
           git add orders_book.csv trades_book.csv nifty_auto_itm_algo.log 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "Update order & trade books [skip ci]"
+            git commit -m "Update Nifty order & trade books [skip ci]"
             git push
           fi
