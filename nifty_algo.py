@@ -1,24 +1,25 @@
-import os
 import csv
-import time
 import logging
+import os
+import time
 from datetime import datetime, timedelta
-import pytz
+
 import pandas as pd
+import pyotp
+import pytz
 import requests
 import telebot
 from SmartApi import SmartConnect
-import pyotp
 
 # =====================================================================
 # 1. CONFIGURATION & STRATEGY PARAMETERS
 # =====================================================================
 IST = pytz.timezone("Asia/Kolkata")
 
-API_KEY = os.getenv("ANGEL_API_KEY", "YOUR_API_KEY")
-CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE", "YOUR_CLIENT_CODE")
-MPIN = os.getenv("ANGEL_MPIN", "YOUR_MPIN")
-TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET", "YOUR_TOTP_SECRET")
+API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
+CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
+MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
+TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET", "YOUR_TOTP_SECRET")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TG_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TG_CHAT_ID")
@@ -37,7 +38,7 @@ NIFTY_SPOT_TOKEN = "99926000"
 INDIA_VIX_TOKEN = "99926009"
 NIFTY_EXCHANGE = "NSE"
 OPTION_EXCHANGE = "NFO"
-LOT_QTY = 65                          # Current Nifty lot rules ke hisab se set karein
+LOT_QTY = 65
 LOTS_PER_TRADE = 1
 TARGET_DELTA = 0.60
 FALLBACK_ITM_OFFSET = 100
@@ -75,6 +76,7 @@ MAX_DAILY_TRADES = 4
 MAX_CONSECUTIVE_LOSSES = 2
 MAX_CONSECUTIVE_WINS = 3
 
+
 # =====================================================================
 # 2. LOGGING, ORDER BOOK, TRADE BOOK & TELEGRAM
 # =====================================================================
@@ -83,7 +85,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
     handlers=[
         logging.StreamHandler(),
-        logging.FileHandler("nifty_auto_itm_algo.log", mode="a"),
+        logging.FileHandler("nifty_auto_itm_algo.log", mode="a", encoding="utf-8"),
     ],
 )
 logger = logging.getLogger("NiftyAutoITMAlgo")
@@ -190,9 +192,6 @@ def connect_smartapi() -> SmartConnect:
 
 
 def get_available_margin(client: SmartConnect) -> float:
-    """
-    Returns available cash/margin if fetchable; returns -1.0 if endpoint unavailable.
-    """
     try:
         rms = client.rmsLimit()
         data = rms.get("data") if isinstance(rms, dict) else None
@@ -273,6 +272,9 @@ def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
 
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
+    if nifty_df.empty:
+        return None
+
     atm = round(spot / 50) * 50
     target_strike = (atm - FALLBACK_ITM_OFFSET) if side == "CE" else (atm + FALLBACK_ITM_OFFSET)
     suffix = "CE" if side == "CE" else "PE"
@@ -455,10 +457,6 @@ def submit_order_with_book_tracking(
     reason: str,
     oi_info: str,
 ) -> tuple[bool, str]:
-    """
-    Attempts order or simulates check; ensures orders rejected due to insufficient funds
-    are explicitly recorded in ORDERS_BOOK_FILE as REJECTED_INSUFFICIENT_FUNDS.
-    """
     req_margin = entry_prem * qty
     avail_margin = get_available_margin(client)
     has_sufficient_funds = True if avail_margin < 0 else (avail_margin >= req_margin)
@@ -533,7 +531,6 @@ def submit_order_with_book_tracking(
             )
             return False, status_tag
 
-    # Paper mode: show rejected-due-to-funds if margin is short, else paper executed
     if not has_sufficient_funds:
         status_tag = "REJECTED_INSUFFICIENT_FUNDS"
         record_order_book(
@@ -600,7 +597,6 @@ def run_algo():
             df_sig = fetch_candles(client, NIFTY_SPOT_TOKEN, SIGNAL_TIMEFRAME, days=5)
             vix = get_india_vix(client)
 
-            # 1. Manage Open Position
             if trade is not None:
                 ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
                 elapsed_mins = (now - trade.entry_time).total_seconds() / 60.0
@@ -657,7 +653,6 @@ def run_algo():
                     )
                     trade = None
 
-            # 2. Entry Check When Flat & After 09:45 AM
             else:
                 if halted_reason:
                     last_status = f"HALTED ({halted_reason})"
@@ -704,7 +699,6 @@ def run_algo():
 
             logger.info(last_status)
 
-            # 3. Periodic Telegram Heartbeat
             if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
                 pos_str = f"{trade.symbol} @{trade.entry_price:.2f} [{trade.mode_tag}]" if trade else "FLAT"
                 send_tg(
