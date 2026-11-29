@@ -26,7 +26,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TG_CHAT_ID")
 
 PAPER_TRADING = True                  # True = Paper/No-fund order-book log, False = Live orders
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi order book / alert show kare
-TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book.csv mein bhi likhega
+TRACK_REJECTED_IN_TRADES_BOOK = True  # Balance kam hone par hit trades ko trades_book.csv mein bhi likhe
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
 
@@ -46,7 +46,9 @@ FALLBACK_ITM_OFFSET = 100
 # Timing Rules
 ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
 SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
+SESSION_END_TIME = (15, 26)           # Clean loop exit after market close for GitHub save
 MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
+MAX_RUNNER_SECONDS = 5 * 3600 + 45 * 60  # 5h 45m safe margin before GitHub 6h job limit
 
 # Opening & Spike Rules
 FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open (No trade)
@@ -176,6 +178,29 @@ def record_trade_book(
             "mode_tag": mode_tag,
         },
     )
+
+
+def log_unexecuted_fund_trade(
+    now_ist: datetime,
+    symbol: str,
+    side: str,
+    prem: float,
+    qty: int,
+    req_margin: float,
+    avail_margin: float,
+    detail: str,
+):
+    status_tag = "REJECTED_INSUFFICIENT_FUNDS"
+    note_txt = f"Balance kam (Req: Rs {req_margin:.0f}, Avail: Rs {avail_margin:.0f}) | {detail}"
+    record_order_book(
+        now_ist, symbol, side, "BUY_HIT", prem, qty,
+        status=status_tag, notes=note_txt
+    )
+    if TRACK_REJECTED_IN_TRADES_BOOK:
+        record_trade_book(
+            now_ist, now_ist, symbol, side, qty, prem, prem,
+            0.0, f"NOT_EXECUTED_INSUFFICIENT_FUNDS ({detail})", "NO_FUND_HIT"
+        )
 
 
 # =====================================================================
@@ -486,21 +511,14 @@ def submit_order_with_book_tracking(
 
             if is_rejected or not has_sufficient_funds:
                 status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-                record_order_book(
-                    now_ist, symbol, side, "BUY", entry_prem, qty,
-                    status=status_tag,
-                    notes=f"Rejected due to funds | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | Resp:{resp} | {reason}"
+                log_unexecuted_fund_trade(
+                    now_ist, symbol, side, entry_prem, qty,
+                    req_margin, avail_margin, f"{reason} | Resp:{resp}"
                 )
-                if TRACK_REJECTED_IN_TRADES_BOOK:
-                    record_trade_book(
-                        now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                        0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-                    )
                 send_tg(
-                    f"ORDER REJECTED (NO FUNDS) | {side} {symbol}\n"
-                    f"Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
-                    f"Order Book: {status_tag}\n"
-                    f"Resp: {resp}"
+                    f"TRADE HIT - NOT EXECUTED (NO FUNDS) | {side} {symbol}\n"
+                    f"Prem: {entry_prem:.2f} | Qty: {qty} | Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
+                    f"Recorded in Orders & Trades Book: {status_tag}"
                 )
                 return False, status_tag
 
@@ -514,39 +532,27 @@ def submit_order_with_book_tracking(
 
         except Exception as exc:
             status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-            record_order_book(
-                now_ist, symbol, side, "BUY", entry_prem, qty,
-                status=status_tag,
-                notes=f"Rejected/error (check funds): {exc} | {reason}"
+            log_unexecuted_fund_trade(
+                now_ist, symbol, side, entry_prem, qty,
+                req_margin, avail_margin, f"Err: {exc} | {reason}"
             )
-            if TRACK_REJECTED_IN_TRADES_BOOK:
-                record_trade_book(
-                    now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                    0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-                )
             send_tg(
-                f"ORDER REJECTED (NO FUNDS/ERR) | {side} {symbol}\n"
-                f"Error: {exc}\n"
-                f"Order Book: {status_tag}"
+                f"TRADE HIT - NOT EXECUTED (NO FUNDS/ERR) | {side} {symbol}\n"
+                f"Prem: {entry_prem:.2f} | Qty: {qty} | Error: {exc}\n"
+                f"Recorded in Orders & Trades Book: {status_tag}"
             )
             return False, status_tag
 
     if not has_sufficient_funds:
         status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-        record_order_book(
-            now_ist, symbol, side, "BUY", entry_prem, qty,
-            status=status_tag,
-            notes=f"Paper no-fund check | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | {reason}"
+        log_unexecuted_fund_trade(
+            now_ist, symbol, side, entry_prem, qty,
+            req_margin, avail_margin, f"Paper fund check | {reason}"
         )
-        if TRACK_REJECTED_IN_TRADES_BOOK:
-            record_trade_book(
-                now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-            )
         send_tg(
-            f"ORDER REJECTED (NO FUNDS - PAPER) | {side} {symbol}\n"
-            f"Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
-            f"Order Book: {status_tag}"
+            f"TRADE HIT - NOT EXECUTED (NO FUNDS - PAPER) | {side} {symbol}\n"
+            f"Prem: {entry_prem:.2f} | Qty: {qty} | Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
+            f"Recorded in Orders & Trades Book: {status_tag}"
         )
         return False, status_tag
 
@@ -563,7 +569,7 @@ def run_algo():
     qty = LOT_QTY * LOTS_PER_TRADE
     send_tg(
         f"Nifty Auto ITM Algo Started\n"
-        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
+        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | LogNoFund: {LOG_TRADE_EVEN_WITHOUT_FUNDS} | BookNoFund: {TRACK_REJECTED_IN_TRADES_BOOK}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
         f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | Timeout: {MAX_HOLD_MINUTES}m"
     )
@@ -579,17 +585,31 @@ def run_algo():
     halted_reason: str | None = None
     last_hb = datetime.now(IST) - timedelta(minutes=HEARTBEAT_MINUTES)
     last_status = "Initializing..."
+    session_start_mono = time.monotonic()
 
     while True:
         now = datetime.now(IST)
         m_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
         m_close = now.replace(hour=15, minute=25, second=0, microsecond=0)
+        session_end = now.replace(hour=SESSION_END_TIME[0], minute=SESSION_END_TIME[1], second=0, microsecond=0)
         entry_after = now.replace(hour=ENTRY_START_TIME[0], minute=ENTRY_START_TIME[1], second=0, microsecond=0)
         sq_off_dt = now.replace(hour=SQUARE_OFF_TIME[0], minute=SQUARE_OFF_TIME[1], second=0, microsecond=0)
 
-        if now.weekday() >= 5 or not (m_open <= now <= m_close):
-            logger.info(f"Market closed ({now.strftime('%Y-%m-%d %H:%M:%S')}).")
+        if (time.monotonic() - session_start_mono) >= MAX_RUNNER_SECONDS:
+            logger.info("Approaching GitHub runner time limit; exiting cleanly to save books/logs.")
+            break
+
+        if now.weekday() >= 5 or now < m_open:
+            logger.info(f"Market closed / pre-open ({now.strftime('%Y-%m-%d %H:%M:%S')}).")
             time.sleep(60)
+            continue
+
+        if now >= session_end:
+            logger.info(f"Market session ended ({now.strftime('%Y-%m-%d %H:%M:%S')}). Exiting cleanly.")
+            break
+
+        if now > m_close:
+            time.sleep(30)
             continue
 
         try:
@@ -695,7 +715,7 @@ def run_algo():
                                         f"{reason} | {oi_info}"
                                     )
                                 elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
+                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE} & {TRADES_BOOK_FILE})"
 
             logger.info(last_status)
 
