@@ -38,22 +38,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install smartapi-python pyotp pandas requests pyTelegramBotAPI pytz ta logzero
 
-      - name: Clean Non-Breaking Spaces
-        run: |
-          python -c "import glob; [open(p, 'w', encoding='utf-8').write(open(p, encoding='utf-8', errors='ignore').read().replace('\u00a0', ' ')) for p in glob.glob('*.py')]"
-
-      - name: Execute Nifty Algo Script
-        run: |
-          python -u nifty_algo.py
-
-      - name: Save Order & Trade Books (If Generated)
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
-          git add orders_book.csv trades_book.csv nifty_auto_itm_algo.log 2>/dev/null || true
-          if ! git diff --staged --quiet; then
-            git commit -m "Update Nifty order & trade books [skip ci]"
+             git commit -m "Update Nifty order & trade books [skip ci]"
             git push
           fi
