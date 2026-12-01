@@ -185,7 +185,7 @@ def record_trade_book(
 
 
 # =====================================================================
-# 3. BROKER & OPTION CHAIN HELPERS
+# 3. BROKER, MARKET DATA & OPTION CHAIN HELPERS
 # =====================================================================
 def connect_smartapi() -> SmartConnect:
     client = SmartConnect(api_key=API_KEY)
@@ -297,6 +297,79 @@ def get_india_vix(client: SmartConnect) -> float:
     except Exception:
         pass
     return 15.0
+
+
+def build_global_and_metals_snapshot() -> str:
+    tickers = {
+        "S&P 500 (US)": "^GSPC",
+        "Nasdaq (US)": "^IXIC",
+        "Dow Jones (US)": "^DJI",
+        "Nikkei 225 (Japan)": "^N225",
+        "Hang Seng (HK)": "^HSI",
+        "Gold Global ($/oz)": "GC=F",
+        "Silver Global ($/oz)": "SI=F",
+        "Gold BeES (NSE)": "GOLDBEES.NS",
+        "Silver BeES (NSE)": "SILVERBEES.NS",
+        "Brent Crude ($)": "BZ=F",
+        "Dollar Index (DXY)": "DX-Y.NYB",
+        "USD / INR": "INR=X",
+    }
+    try:
+        import yfinance as yf
+    except Exception:
+        return "Global/Metals snapshot unavailable (yfinance not installed)"
+
+    lines = []
+    for label, sym in tickers.items():
+        try:
+            hist = yf.Ticker(sym).history(period="5d")
+            if len(hist) >= 2:
+                prev_close = float(hist["Close"].iloc[-2])
+                latest = float(hist["Close"].iloc[-1])
+                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
+                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
+            elif len(hist) == 1:
+                latest = float(hist["Close"].iloc[-1])
+                lines.append(f"• {label}: {latest:.2f}")
+            else:
+                lines.append(f"• {label}: N/A")
+        except Exception:
+            lines.append(f"• {label}: N/A")
+    return "\n".join(lines)
+
+
+def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, sent_tags: set[str]):
+    mins_from_0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
+    mins_from_1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
+
+    tag = None
+    if 0 <= mins_from_0845 <= 20:
+        tag = f"MORNING_0845_{now_ist.strftime('%Y-%m-%d')}"
+    elif 0 <= mins_from_1645 <= 20:
+        tag = f"EVENING_1645_{now_ist.strftime('%Y-%m-%d')}"
+
+    if not tag or tag in sent_tags:
+        return
+
+    sent_tags.add(tag)
+    session_label = "08:45 AM MORNING BRIEF" if "MORNING" in tag else "04:45 PM EVENING BRIEF"
+    vix_str = "N/A"
+    if client is not None:
+        try:
+            vix_str = f"{get_india_vix(client):.2f}"
+        except Exception:
+            vix_str = "N/A"
+
+    global_info = build_global_and_metals_snapshot()
+
+    msg = (
+        f"{session_label} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\n"
+        f"India VIX: {vix_str}\n"
+        f"----------------------------------\n"
+        f"GLOBAL, GOLD/SILVER & CUES:\n"
+        f"{global_info}"
+    )
+    send_tg(msg)
 
 
 def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
@@ -533,348 +606,4 @@ def submit_order_with_book_tracking(
             "stoploss": "0",
             "quantity": str(qty),
         }
-        try:
-            resp = client.placeOrder(order_payload)
-            logger.info(f"Broker placeOrder response: {resp}")
-            resp_str = str(resp).lower()
-            is_rejected = (
-                isinstance(resp, dict) and not resp.get("status", True)
-            ) or any(k in resp_str for k in ("reject", "insufficient", "margin", "fund"))
-
-            if is_rejected or not has_sufficient_funds:
-                status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-                record_order_book(
-                    now_ist, symbol, side, "BUY", entry_prem, qty,
-                    status=status_tag,
-                    notes=f"Rejected due to funds | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | Resp:{resp} | {reason}"
-                )
-                if TRACK_REJECTED_IN_TRADES_BOOK:
-                    record_trade_book(
-                        now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                        0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-                    )
-                send_tg(
-                    f"ORDER REJECTED (NO FUNDS) | {side} {symbol}\n"
-                    f"Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
-                    f"Order Book: {status_tag}\n"
-                    f"Resp: {resp}"
-                )
-                return False, status_tag
-
-            status_tag = "EXECUTED_LIVE"
-            record_order_book(
-                now_ist, symbol, side, "BUY", entry_prem, qty,
-                status=status_tag,
-                notes=f"{reason} | {oi_info} | Resp:{resp}"
-            )
-            return True, status_tag
-
-        except Exception as exc:
-            status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-            record_order_book(
-                now_ist, symbol, side, "BUY", entry_prem, qty,
-                status=status_tag,
-                notes=f"Rejected/error (check funds): {exc} | {reason}"
-            )
-            if TRACK_REJECTED_IN_TRADES_BOOK:
-                record_trade_book(
-                    now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                    0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-                )
-            send_tg(
-                f"ORDER REJECTED (NO FUNDS/ERR) | {side} {symbol}\n"
-                f"Error: {exc}\n"
-                f"Order Book: {status_tag}"
-            )
-            return False, status_tag
-
-    if not has_sufficient_funds:
-        status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-        record_order_book(
-            now_ist, symbol, side, "BUY", entry_prem, qty,
-            status=status_tag,
-            notes=f"Paper no-fund check | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | {reason}"
-        )
-        if TRACK_REJECTED_IN_TRADES_BOOK:
-            record_trade_book(
-                now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
-            )
-        send_tg(
-            f"ORDER REJECTED (NO FUNDS - PAPER) | {side} {symbol}\n"
-            f"Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
-            f"Order Book: {status_tag}"
-        )
-        return False, status_tag
-
-    status_tag = "PAPER_EXECUTED"
-    record_order_book(
-        now_ist, symbol, side, "BUY", entry_prem, qty,
-        status=status_tag,
-        notes=f"{reason} | {oi_info}"
-    )
-    return True, status_tag
-
-
-def run_algo():
-    qty = LOT_QTY * LOTS_PER_TRADE
-    send_tg(
-        f"Nifty Auto ITM Algo Started\n"
-        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
-        f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
-        f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | BE: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
-    )
-
-    client = connect_smartapi()
-    send_previous_day_summary(client)
-    nifty_df = load_nifty_options_master()
-
-    trade: ActiveOptionTrade | None = None
-    last_trade_dt: datetime | None = None
-    trades_today = 0
-    consec_losses = 0
-    consec_wins = 0
-    day_pnl = 0.0
-    halted_reason: str | None = None
-    last_hb = datetime.now(IST) - timedelta(minutes=HEARTBEAT_MINUTES)
-    last_status = "Initializing..."
-
-    while True:
-        now = datetime.now(IST)
-        m_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
-        m_close = now.replace(hour=MARKET_CLOSE_TIME[0], minute=MARKET_CLOSE_TIME[1], second=0, microsecond=0)
-        entry_after = now.replace(hour=ENTRY_START_TIME[0], minute=ENTRY_START_TIME[1], second=0, microsecond=0)
-        sq_off_dt = now.replace(hour=SQUARE_OFF_TIME[0], minute=SQUARE_OFF_TIME[1], second=0, microsecond=0)
-
-        is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
-        if is_closed:
-            if EXIT_AFTER_MARKET_CLOSE and trade is None:
-                exit_msg = (
-                    f"Nifty Auto ITM Algo Exited Cleanly ({now.strftime('%Y-%m-%d %H:%M:%S')}) | "
-                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | Day PnL: Rs {day_pnl:.2f}"
-                )
-                logger.info(exit_msg)
-                break
-            logger.info(f"Market closed ({now.strftime('%Y-%m-%d %H:%M:%S')}).")
-            time.sleep(60)
-            continue
-
-        try:
-            df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
-            df_sig = fetch_candles(client, NIFTY_SPOT_TOKEN, SIGNAL_TIMEFRAME, days=5)
-            vix = get_india_vix(client)
-            macro_15m = get_macro_trend_15m(df_15m)
-
-            if trade is not None:
-                ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
-                elapsed_mins = (now - trade.entry_time).total_seconds() / 60.0
-                gain_pct = ((ltp - trade.entry_price) / trade.entry_price) if trade.entry_price > 0 else 0.0
-
-                if not trade.breakeven_moved and gain_pct >= BREAKEVEN_TRIGGER_PCT:
-                    trade.sl_price = max(trade.sl_price, round(trade.entry_price, 2))
-                    trade.breakeven_moved = True
-                    send_tg(f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} (LTP: {ltp:.2f})")
-
-                macro_flipped = (
-                    EXIT_ON_MACRO_FLIP
-                    and (
-                        (trade.side == "CE" and macro_15m == "BEARISH")
-                        or (trade.side == "PE" and macro_15m == "BULLISH")
-                    )
-                )
-
-                exit_reason = None
-                outcome = "FLAT"
-
-                if ltp <= trade.sl_price:
-                    exit_reason = ("Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit") + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
-                    outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
-                elif ltp >= trade.target_price:
-                    exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
-                    outcome = "WIN"
-                elif macro_flipped:
-                    exit_reason = f"15m Macro Flipped to {macro_15m}"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-                elif elapsed_mins >= MAX_HOLD_MINUTES:
-                    exit_reason = f"45-Min Timeout ({elapsed_mins:.1f}m)"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-                elif now >= sq_off_dt:
-                    exit_reason = "03:10 PM Square-off"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-
-                if exit_reason:
-                    pnl = (ltp - trade.entry_price) * trade.qty
-                    day_pnl += pnl
-
-                    if outcome == "LOSS":
-                        consec_losses += 1
-                        consec_wins = 0
-                    elif outcome == "WIN":
-                        consec_wins += 1
-                        consec_losses = 0
-
-                    if consec_losses >= MAX_CONSECUTIVE_LOSSES:
-                        halted_reason = f"Circuit Breaker: {consec_losses} consecutive SL hits"
-                    elif consec_wins >= MAX_CONSECUTIVE_WINS:
-                        halted_reason = f"Circuit Breaker: {consec_wins} consecutive wins"
-                    elif trades_today >= MAX_DAILY_TRADES:
-                        halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
-
-                    record_order_book(
-                        now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
-                        status=f"RECORDED_{trade.mode_tag}", notes=exit_reason
-                    )
-                    record_trade_book(
-                        trade.entry_time, now, trade.symbol, trade.side, trade.qty,
-                        trade.entry_price, ltp, pnl, exit_reason, trade.mode_tag
-                    )
-
-                    send_tg(
-                        f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
-                        f"Reason: {exit_reason}\n"
-                        f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
-                        f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
-                        f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
-                    )
-                    trade = None
-                    last_trade_dt = now
-
-            else:
-                cooldown_rem = (
-                    (COOLDOWN_MINUTES * 60.0 - (now - last_trade_dt).total_seconds()) / 60.0
-                    if last_trade_dt is not None
-                    else 0.0
-                )
-
-                if halted_reason:
-                    last_status = f"HALTED ({halted_reason})"
-                elif now < entry_after:
-                    last_status = f"Waiting till {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} AM"
-                elif now >= sq_off_dt:
-                    last_status = "Past 03:10 PM square-off cutoff"
-                elif cooldown_rem > 0:
-                    last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
-                elif trades_today >= MAX_DAILY_TRADES:
-                    halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
-                    last_status = halted_reason
-                else:
-                    side, reason = evaluate_entry_conditions(df_15m, df_sig, vix, now)
-                    last_status = reason
-
-                    if side in ("CE", "PE"):
-                        oi_ok, oi_info = check_oi_and_pcr(client, side)
-                        if not oi_ok:
-                            last_status = f"{side} rejected by {oi_info}"
-                        else:
-                            spot = float(df_sig.iloc[-1]["close"])
-                            contract = select_itm_060_contract(nifty_df, spot, side)
-                            if not contract:
-                                send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
-                            else:
-                                sym = contract["symbol"]
-                                tok = str(contract["token"])
-                                fallback_prem = 165.0 if side == "CE" else 160.0
-                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
-
-                                accepted, status_tag = submit_order_with_book_tracking(
-                                    client, now, sym, tok, side, entry_prem, qty, reason, oi_info
-                                )
-                                if accepted:
-                                    trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
-                                    last_trade_dt = now
-                                    trades_today += 1
-                                    send_tg(
-                                        f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                        f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
-                                        f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
-                                        f"{reason} | {oi_info}"
-                                    )
-                                elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
-
-            logger.info(last_status)
-
-            if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
-                pos_str = f"{trade.symbol} @{trade.entry_price:.2f} [{trade.mode_tag}]" if trade else "FLAT"
-                send_tg(
-                    f"Heartbeat ({now.strftime('%H:%M')}) | {pos_str} | "
-                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | PnL: Rs {day_pnl:.2f}\n"
-                    f"{last_status}"
-                )
-                last_hb = now
-
-        except Exception as exc:
-            err_msg = f"Algo error: {exc}"
-            logger.exception(err_msg)
-            send_tg(err_msg)
-
-        time.sleep(SCAN_INTERVAL_SEC)
-
-def build_global_and_metals_snapshot() -> str:
-    tickers = {
-        "S&P 500 (US)": "^GSPC",
-        "Nasdaq (US)": "^IXIC",
-        "Dow Jones (US)": "^DJI",
-        "Nikkei 225 (Japan)": "^N225",
-        "Hang Seng (HK)": "^HSI",
-        "Gold Global ($/oz)": "GC=F",
-        "Silver Global ($/oz)": "SI=F",
-        "Gold BeES (NSE)": "GOLDBEES.NS",
-        "Silver BeES (NSE)": "SILVERBEES.NS",
-        "Brent Crude ($)": "BZ=F",
-        "Dollar Index (DXY)": "DX-Y.NYB",
-        "USD / INR": "INR=X",
-    }
-    try:
-        import yfinance as yf
-    except Exception:
-        return "Global/Metals snapshot unavailable (yfinance not installed)"
-
-    lines = []
-    for label, sym in tickers.items():
-        try:
-            hist = yf.Ticker(sym).history(period="5d")
-            if len(hist) >= 2:
-                prev_close = float(hist["Close"].iloc[-2])
-                latest = float(hist["Close"].iloc[-1])
-                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
-                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
-            elif len(hist) == 1:
-                latest = float(hist["Close"].iloc[-1])
-                lines.append(f"• {label}: {latest:.2f}")
-            else:
-                lines.append(f"• {label}: N/A")
-        except Exception:
-            lines.append(f"• {label}: N/A")
-    return "\n".join(lines)
-
-
-def send_scheduled_brief_if_due(client: SmartConnect, now_ist: datetime, sent_tags: set[str]):
-    mins_from_0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
-    mins_from_1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
-
-    tag = None
-    if 0 <= mins_from_0845 <= 15:
-        tag = f"MORNING_0845_{now_ist.strftime('%Y-%m-%d')}"
-    elif 0 <= mins_from_1645 <= 15:
-        tag = f"EVENING_1645_{now_ist.strftime('%Y-%m-%d')}"
-
-    if not tag or tag in sent_tags:
-        return
-
-    sent_tags.add(tag)
-    session_label = "08:45 AM MORNING BRIEF" if "MORNING" in tag else "04:45 PM EVENING BRIEF"
-    vix_val = get_india_vix(client)
-    global_info = build_global_and_metals_snapshot()
-
-    msg = (
-        f"{session_label} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\n"
-        f"India VIX: {vix_val:.2f}\n"
-        f"----------------------------------\n"
-        f"GLOBAL, GOLD/SILVER & CUES:\n"
-        f"{global_info}"
-    )
-    send_tg(msg)
-
-if __name__ == "__main__":
-    run_algo()
+        try
