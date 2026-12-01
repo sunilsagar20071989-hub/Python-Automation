@@ -810,6 +810,71 @@ def run_algo():
 
         time.sleep(SCAN_INTERVAL_SEC)
 
+def build_global_and_metals_snapshot() -> str:
+    tickers = {
+        "S&P 500 (US)": "^GSPC",
+        "Nasdaq (US)": "^IXIC",
+        "Dow Jones (US)": "^DJI",
+        "Nikkei 225 (Japan)": "^N225",
+        "Hang Seng (HK)": "^HSI",
+        "Gold Global ($/oz)": "GC=F",
+        "Silver Global ($/oz)": "SI=F",
+        "Gold BeES (NSE)": "GOLDBEES.NS",
+        "Silver BeES (NSE)": "SILVERBEES.NS",
+        "Brent Crude ($)": "BZ=F",
+        "Dollar Index (DXY)": "DX-Y.NYB",
+        "USD / INR": "INR=X",
+    }
+    try:
+        import yfinance as yf
+    except Exception:
+        return "Global/Metals snapshot unavailable (yfinance not installed)"
+
+    lines = []
+    for label, sym in tickers.items():
+        try:
+            hist = yf.Ticker(sym).history(period="5d")
+            if len(hist) >= 2:
+                prev_close = float(hist["Close"].iloc[-2])
+                latest = float(hist["Close"].iloc[-1])
+                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
+                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
+            elif len(hist) == 1:
+                latest = float(hist["Close"].iloc[-1])
+                lines.append(f"• {label}: {latest:.2f}")
+            else:
+                lines.append(f"• {label}: N/A")
+        except Exception:
+            lines.append(f"• {label}: N/A")
+    return "\n".join(lines)
+
+
+def send_scheduled_brief_if_due(client: SmartConnect, now_ist: datetime, sent_tags: set[str]):
+    mins_from_0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
+    mins_from_1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
+
+    tag = None
+    if 0 <= mins_from_0845 <= 15:
+        tag = f"MORNING_0845_{now_ist.strftime('%Y-%m-%d')}"
+    elif 0 <= mins_from_1645 <= 15:
+        tag = f"EVENING_1645_{now_ist.strftime('%Y-%m-%d')}"
+
+    if not tag or tag in sent_tags:
+        return
+
+    sent_tags.add(tag)
+    session_label = "08:45 AM MORNING BRIEF" if "MORNING" in tag else "04:45 PM EVENING BRIEF"
+    vix_val = get_india_vix(client)
+    global_info = build_global_and_metals_snapshot()
+
+    msg = (
+        f"{session_label} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\n"
+        f"India VIX: {vix_val:.2f}\n"
+        f"----------------------------------\n"
+        f"GLOBAL, GOLD/SILVER & CUES:\n"
+        f"{global_info}"
+    )
+    send_tg(msg)
 
 if __name__ == "__main__":
     run_algo()
