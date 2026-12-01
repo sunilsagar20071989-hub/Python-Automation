@@ -46,7 +46,22 @@ jobs:
 
       - name: Execute Nifty Algo Script
         run: |
-          python -u nifty_algo.py
+          set -o pipefail
+          git rev-parse HEAD
+          head -n 6 nifty_algo.py
+          python -u nifty_algo.py | tee algo_run.log
+
+      - name: Verify TOP_LEVEL_HIT and TOP_TG_STATUS
+        if: always()
+        run: |
+          if [ ! -f algo_run.log ]; then
+            echo "MISSING algo_run.log"
+            exit 1
+          fi
+          echo "=== TOP_LEVEL_HIT LINES ==="
+          grep -n "TOP_LEVEL_HIT" algo_run.log || (echo "TOP_LEVEL_HIT NOT FOUND"; exit 1)
+          echo "=== TOP_TG_STATUS LINES ==="
+          grep -n "TOP_TG_STATUS" algo_run.log || (echo "TOP_TG_STATUS NOT FOUND"; exit 1)
 
       - name: Save Order & Trade Books (If Generated)
         if: always()
