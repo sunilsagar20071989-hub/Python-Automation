@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '15 3 * * 1-5'
+    - cron: '15 11 * * 1-5'
 
 permissions:
   contents: write
@@ -36,7 +37,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install smartapi-python pyotp pandas requests pyTelegramBotAPI pytz ta logzero
+          pip install smartapi-python pyotp pandas requests pyTelegramBotAPI pytz ta logzero yfinance
 
       - name: Clean Non-Breaking Spaces
         run: |
