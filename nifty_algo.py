@@ -1,18 +1,693 @@
+import csv
+import logging
 import os
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
+
+import pandas as pd
+import pyotp
 import pytz
 import requests
+import telebot
+from SmartApi import SmartConnect
 
 IST = pytz.timezone("Asia/Kolkata")
-token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
-print(f"CHECK START | Time: {now_str} | Token len: {len(token)} | Chat ID: {chat_id}", flush=True)
 
-r = requests.post(
-    f"https://api.telegram.org/bot{token}/sendMessage",
-    json={"chat_id": chat_id, "text": f"15-line GitHub Actions check passed at {now_str}"},
-    timeout=20,
+# =====================================================================
+# 0. STARTUP TELEGRAM DIAGNOSTIC CHECK (15-LINE CHECK)
+# =====================================================================
+def run_telegram_startup_check():
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+
+    print(f"CHECK START | Time: {now_str} | Token len: {len(token)} | Chat ID: {chat_id}", flush=True)
+
+    if not token or not chat_id:
+        print("TG RESPONSE | SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
+        return
+
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": f"15-line GitHub Actions check passed at {now_str}"},
+            timeout=20,
+        )
+        print(f"TG RESPONSE | HTTP {r.status_code} | Body: {r.text}", flush=True)
+    except Exception as exc:
+        print(f"TG RESPONSE | ERROR | {exc}", flush=True)
+
+
+# =====================================================================
+# 1. CONFIGURATION & STRATEGY PARAMETERS
+# =====================================================================
+API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
+CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
+MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
+TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET", "YOUR_TOTP_SECRET")
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TG_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TG_CHAT_ID")
+
+PAPER_TRADING = True                  # True = Paper/No-fund order-book log, False = Live orders
+LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi order book / alert show kare
+TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book.csv mein bhi likhega
+SCAN_INTERVAL_SEC = 30
+HEARTBEAT_MINUTES = 30
+EXIT_AFTER_MARKET_CLOSE = True        # True = Weekend ya market close ke baad open trade na ho toh clean exit
+COOLDOWN_MINUTES = 12                 # Trade exit/entry ke baad repeat entry rokne ka cooldown
+
+ORDERS_BOOK_FILE = "orders_book.csv"
+TRADES_BOOK_FILE = "trades_book.csv"
+
+# Nifty & Option Settings (Buyer Only: CE & PE)
+NIFTY_SPOT_TOKEN = "99926000"
+INDIA_VIX_TOKEN = "99926009"
+NIFTY_EXCHANGE = "NSE"
+OPTION_EXCHANGE = "NFO"
+LOT_QTY = 65
+LOTS_PER_TRADE = 1
+TARGET_DELTA = 0.60
+FALLBACK_ITM_OFFSET = 100
+
+# Timing Rules
+ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
+SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
+MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
+MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
+
+# Opening & Spike Rules
+FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open
+ALLOW_FLAT_OPEN_WITH_CONFIRM = True   # True => Flat open par bhi 15m + RSI confirmation se trade allowed
+PULLBACK_EMA_TOL_PCT = 0.30           # Distance tolerance near 21 EMA / prev_close
+MAX_CANDLE_RANGE_PCT = 0.75           # Avoid sudden wide spike candles
+SIGNAL_TIMEFRAME = "FIVE_MINUTE"      # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
+
+# Indicator & Market Filters
+EMA_FAST = 9
+EMA_SLOW = 21
+RSI_PERIOD = 14
+RSI_CE_MIN = 60.0
+RSI_PE_MAX = 40.0
+
+VIX_MIN = 10.0
+VIX_MAX = 24.0
+
+PCR_CE_MIN = 0.90
+PCR_PE_MAX = 1.10
+
+# Per-Trade Risk / Reward & Breakeven (%)
+SL_PCT = 0.075                        # 7.5% Stop Loss on premium
+TARGET_PCT = 0.215                    # 21.50% Target on premium
+BREAKEVEN_TRIGGER_PCT = 0.09          # +9% gain par SL entry price (breakeven) par shift hoga
+EXIT_ON_MACRO_FLIP = True             # 15m macro trend opposite hone par exit
+
+# Daily Risk & Circuit Breakers
+MAX_DAILY_TRADES = 4
+MAX_CONSECUTIVE_LOSSES = 2
+MAX_CONSECUTIVE_WINS = 3
+
+
+# =====================================================================
+# 2. LOGGING, ORDER BOOK, TRADE BOOK & TELEGRAM
+# =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("nifty_auto_itm_algo.log", mode="a", encoding="utf-8"),
+    ],
 )
-print(f"TG RESPONSE | HTTP {r.status_code} | Body: {r.text}", flush=True)
+logger = logging.getLogger("NiftyAutoITMAlgo")
+
+tg_bot = (
+    telebot.TeleBot(TELEGRAM_BOT_TOKEN)
+    if TELEGRAM_BOT_TOKEN and "YOUR_TG_BOT_TOKEN" not in TELEGRAM_BOT_TOKEN
+    else None
+)
+
+
+def send_tg(msg: str):
+    logger.info(msg.replace("\n", " | "))
+    if tg_bot and TELEGRAM_CHAT_ID and "YOUR_TG_CHAT_ID" not in TELEGRAM_CHAT_ID:
+        try:
+            tg_bot.send_message(TELEGRAM_CHAT_ID, msg)
+        except Exception as exc:
+            logger.error(f"Telegram send error: {exc}")
+
+
+def append_csv_row(filepath: str, headers: list[str], row_dict: dict):
+    file_exists = os.path.isfile(filepath)
+    with open(filepath, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=headers)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row_dict)
+
+
+def record_order_book(
+    now_ist: datetime,
+    symbol: str,
+    side: str,
+    action: str,
+    price: float,
+    qty: int,
+    status: str,
+    notes: str,
+):
+    headers = [
+        "timestamp", "symbol", "side", "action", "price", "qty", "status", "notes"
+    ]
+    append_csv_row(
+        ORDERS_BOOK_FILE,
+        headers,
+        {
+            "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": symbol,
+            "side": side,
+            "action": action,
+            "price": round(price, 2),
+            "qty": qty,
+            "status": status,
+            "notes": notes,
+        },
+    )
+
+
+def record_trade_book(
+    entry_time: datetime,
+    exit_time: datetime,
+    symbol: str,
+    side: str,
+    qty: int,
+    entry_price: float,
+    exit_price: float,
+    pnl: float,
+    exit_reason: str,
+    mode_tag: str,
+):
+    headers = [
+        "entry_time", "exit_time", "symbol", "side", "qty",
+        "entry_price", "exit_price", "pnl", "exit_reason", "mode_tag"
+    ]
+    append_csv_row(
+        TRADES_BOOK_FILE,
+        headers,
+        {
+            "entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "entry_price": round(entry_price, 2),
+            "exit_price": round(exit_price, 2),
+            "pnl": round(pnl, 2),
+            "exit_reason": exit_reason,
+            "mode_tag": mode_tag,
+        },
+    )
+
+
+# =====================================================================
+# 3. BROKER, MARKET DATA & OPTION CHAIN HELPERS
+# =====================================================================
+def connect_smartapi() -> SmartConnect:
+    client = SmartConnect(api_key=API_KEY)
+    totp_code = pyotp.TOTP(TOTP_SECRET).now()
+    session = client.generateSession(CLIENT_CODE, MPIN, totp_code)
+    if not session or not session.get("status"):
+        raise RuntimeError(f"SmartAPI login failed: {session}")
+    logger.info("SmartAPI session active.")
+    return client
+
+
+def get_available_margin(client: SmartConnect) -> float:
+    try:
+        rms = client.rmsLimit()
+        data = rms.get("data") if isinstance(rms, dict) else None
+        if isinstance(data, dict):
+            for key in ("availablecash", "net"):
+                if key in data and data[key] is not None:
+                    return float(data[key])
+    except Exception:
+        pass
+    return -1.0
+
+
+def load_nifty_options_master() -> pd.DataFrame:
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    resp = requests.get(url, timeout=30)
+    resp.raise_for_status()
+    df = pd.DataFrame(resp.json())
+    nifty_df = df[(df["name"] == "NIFTY") & (df["instrumenttype"] == "OPTIDX")].copy()
+    nifty_df["strike"] = pd.to_numeric(nifty_df["strike"], errors="coerce")
+    nifty_df["expiry_dt"] = pd.to_datetime(nifty_df["expiry"], format="%d%b%Y", errors="coerce")
+    today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    nifty_df = nifty_df[nifty_df["expiry_dt"] >= today_start].sort_values("expiry_dt")
+    return nifty_df
+
+
+def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5) -> pd.DataFrame:
+    now_ist = datetime.now(IST)
+    from_dt = (now_ist - timedelta(days=days)).strftime("%Y-%m-%d 09:15")
+    to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
+
+    res = client.getCandleData({
+        "exchange": NIFTY_EXCHANGE,
+        "symboltoken": token,
+        "interval": interval,
+        "fromdate": from_dt,
+        "todate": to_dt,
+    })
+    rows = res.get("data") if isinstance(res, dict) else None
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
+
+
+def send_previous_day_summary(client: SmartConnect):
+    df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
+    if df_15m.empty:
+        send_tg("Previous Day Data Check: Candle data nahi mila.")
+        return
+
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str].copy()
+
+    if prev_df.empty:
+        send_tg("Previous Day Data Check: Pichle din ka data available nahi hai.")
+        return
+
+    prev_df["day_str"] = prev_df["timestamp"].dt.strftime("%Y-%m-%d")
+    last_day = prev_df["day_str"].iloc[-1]
+    day_candles = prev_df[prev_df["day_str"] == last_day]
+
+    day_open = float(day_candles.iloc[0]["open"])
+    day_high = float(day_candles["high"].max())
+    day_low = float(day_candles["low"].min())
+    day_close = float(day_candles.iloc[-1]["close"])
+
+    chg_pts = day_close - day_open
+    chg_pct = (chg_pts / day_open) * 100.0 if day_open > 0 else 0.0
+
+    if abs(chg_pct) < 0.25:
+        trend_tag = "SIDEWAYS"
+    elif chg_pct >= 0.25:
+        trend_tag = "UP"
+    else:
+        trend_tag = "DOWN"
+
+    msg = (
+        f"Nifty Previous Day Summary ({last_day})\n"
+        f"Trend: {trend_tag} ({chg_pts:+.1f} pts | {chg_pct:+.2f}%)\n"
+        f"Open: {day_open:.2f} | High: {day_high:.2f}\n"
+        f"Low: {day_low:.2f} | Close: {day_close:.2f}"
+    )
+    send_tg(msg)
+
+
+def get_india_vix(client: SmartConnect) -> float:
+    try:
+        q = client.ltpData(NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
+        val = q.get("data", {}).get("ltp")
+        if val and float(val) > 0:
+            return float(val)
+    except Exception:
+        pass
+    return 15.0
+
+
+def build_global_and_metals_snapshot() -> str:
+    tickers = {
+        "S&P 500 (US)": "^GSPC",
+        "Nasdaq (US)": "^IXIC",
+        "Dow Jones (US)": "^DJI",
+        "Nikkei 225 (Japan)": "^N225",
+        "Hang Seng (HK)": "^HSI",
+        "Gold Global ($/oz)": "GC=F",
+        "Silver Global ($/oz)": "SI=F",
+        "Gold BeES (NSE)": "GOLDBEES.NS",
+        "Silver BeES (NSE)": "SILVERBEES.NS",
+        "Brent Crude ($)": "BZ=F",
+        "Dollar Index (DXY)": "DX-Y.NYB",
+        "USD / INR": "INR=X",
+    }
+    try:
+        import yfinance as yf
+    except Exception:
+        return "Global/Metals snapshot unavailable (yfinance not installed)"
+
+    lines = []
+    for label, sym in tickers.items():
+        try:
+            hist = yf.Ticker(sym).history(period="5d")
+            if len(hist) >= 2:
+                prev_close = float(hist["Close"].iloc[-2])
+                latest = float(hist["Close"].iloc[-1])
+                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
+                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
+            elif len(hist) == 1:
+                latest = float(hist["Close"].iloc[-1])
+                lines.append(f"• {label}: {latest:.2f}")
+            else:
+                lines.append(f"• {label}: N/A")
+        except Exception:
+            lines.append(f"• {label}: N/A")
+    return "\n".join(lines)
+
+
+def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, sent_tags: set[str]):
+    mins_from_0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
+    mins_from_1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
+
+    tag = None
+    if 0 <= mins_from_0845 <= 20:
+        tag = f"MORNING_0845_{now_ist.strftime('%Y-%m-%d')}"
+    elif 0 <= mins_from_1645 <= 20:
+        tag = f"EVENING_1645_{now_ist.strftime('%Y-%m-%d')}"
+
+    if not tag or tag in sent_tags:
+        return
+
+    sent_tags.add(tag)
+    session_label = "08:45 AM MORNING BRIEF" if "MORNING" in tag else "04:45 PM EVENING BRIEF"
+    vix_str = "N/A"
+    if client is not None:
+        try:
+            vix_str = f"{get_india_vix(client):.2f}"
+        except Exception:
+            vix_str = "N/A"
+
+    global_info = build_global_and_metals_snapshot()
+
+    msg = (
+        f"{session_label} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\n"
+        f"India VIX: {vix_str}\n"
+        f"----------------------------------\n"
+        f"GLOBAL, GOLD/SILVER & CUES:\n"
+        f"{global_info}"
+    )
+    send_tg(msg)
+
+
+def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
+    try:
+        if hasattr(client, "getOptionChain"):
+            oc = client.getOptionChain("NIFTY", "")
+            data = oc.get("data") if isinstance(oc, dict) else None
+            if isinstance(data, list) and len(data) > 0:
+                ce_oi = sum(float(x.get("ce", {}).get("oi", 0) or 0) for x in data)
+                pe_oi = sum(float(x.get("pe", {}).get("oi", 0) or 0) for x in data)
+                if ce_oi > 0:
+                    pcr = pe_oi / ce_oi
+                    if side == "CE" and pcr < PCR_CE_MIN:
+                        return False, f"PCR {pcr:.2f} < {PCR_CE_MIN} blocks CE"
+                    if side == "PE" and pcr > PCR_PE_MAX:
+                        return False, f"PCR {pcr:.2f} > {PCR_PE_MAX} blocks PE"
+                    return True, f"PCR:{pcr:.2f} (CE_OI:{int(ce_oi)}, PE_OI:{int(pe_oi)})"
+    except Exception as exc:
+        logger.debug(f"Option chain OI check fallback: {exc}")
+    return True, "PCR/OI:Fallback_OK"
+
+
+def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
+    if nifty_df.empty:
+        return None
+
+    atm = round(spot / 50) * 50
+    target_strike = (atm - FALLBACK_ITM_OFFSET) if side == "CE" else (atm + FALLBACK_ITM_OFFSET)
+    suffix = "CE" if side == "CE" else "PE"
+
+    nearest_exp = nifty_df["expiry_dt"].iloc[0]
+    exp_df = nifty_df[nifty_df["expiry_dt"] == nearest_exp].copy()
+
+    candidate_strikes = (
+        [target_strike, target_strike - 50, target_strike + 50]
+        if side == "CE"
+        else [target_strike, target_strike + 50, target_strike - 50]
+    )
+
+    for st in candidate_strikes:
+        if side == "CE" and st >= spot:
+            continue
+        if side == "PE" and st <= spot:
+            continue
+
+        matched = exp_df[
+            (exp_df["strike"] == st * 100) & (exp_df["symbol"].str.endswith(suffix))
+        ]
+        if matched.empty:
+            matched = exp_df[
+                (exp_df["strike"] == st) & (exp_df["symbol"].str.endswith(suffix))
+            ]
+        if not matched.empty:
+            row = matched.iloc[0].to_dict()
+            row["chosen_strike"] = st
+            row["target_delta"] = TARGET_DELTA
+            return row
+
+    return None
+
+
+# =====================================================================
+# 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE
+# =====================================================================
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["ema_9"] = out["close"].ewm(span=EMA_FAST, adjust=False).mean()
+    out["ema_21"] = out["close"].ewm(span=EMA_SLOW, adjust=False).mean()
+
+    delta = out["close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    out["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
+    return out
+
+
+def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
+    if df_15m.empty or len(df_15m) < 25:
+        return "NEUTRAL"
+    ind_15m = add_indicators(df_15m)
+    last_15m = ind_15m.iloc[-1]
+    ema9_15m = float(last_15m["ema_9"])
+    ema21_15m = float(last_15m["ema_21"])
+    if ema9_15m > ema21_15m:
+        return "BULLISH"
+    if ema9_15m < ema21_15m:
+        return "BEARISH"
+    return "NEUTRAL"
+
+
+def classify_opening_and_prev_close(df_15m: pd.DataFrame, now_ist: datetime):
+    today_str = now_ist.strftime("%Y-%m-%d")
+    today_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") == today_str]
+    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str]
+
+    if today_df.empty or prev_df.empty:
+        return "UNKNOWN", None, None
+
+    prev_close = float(prev_df.iloc[-1]["close"])
+    day_open = float(today_df.iloc[0]["open"])
+    gap_pct = ((day_open - prev_close) / prev_close) * 100.0
+
+    if abs(gap_pct) <= FLAT_OPEN_PCT:
+        open_type = "FLAT"
+    elif gap_pct > FLAT_OPEN_PCT:
+        open_type = "GAP_UP"
+    else:
+        open_type = "GAP_DOWN"
+
+    return open_type, prev_close, day_open
+
+
+def evaluate_entry_conditions(
+    df_15m: pd.DataFrame,
+    df_sig: pd.DataFrame,
+    vix: float,
+    now_ist: datetime,
+):
+    if df_15m.empty or len(df_15m) < 25 or df_sig.empty or len(df_sig) < 25:
+        return None, "Insufficient candle history"
+
+    if not (VIX_MIN <= vix <= VIX_MAX):
+        return None, f"VIX {vix:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
+
+    macro_15m = get_macro_trend_15m(df_15m)
+    open_type, prev_close, day_open = classify_opening_and_prev_close(df_15m, now_ist)
+
+    if open_type == "FLAT" and not ALLOW_FLAT_OPEN_WITH_CONFIRM:
+        return None, f"FLAT OPEN ({day_open:.1f} vs prev close {prev_close:.1f}) -> NO TRADE"
+    if open_type == "UNKNOWN" or prev_close is None:
+        return None, "Prev close / opening data unavailable"
+
+    ind_sig = add_indicators(df_sig)
+    curr = ind_sig.iloc[-1]
+    prev = ind_sig.iloc[-2]
+
+    spot = float(curr["close"])
+    high_c = float(curr["high"])
+    low_c = float(curr["low"])
+    ema9 = float(curr["ema_9"])
+    ema21 = float(curr["ema_21"])
+    prev_ema9 = float(prev["ema_9"])
+    prev_ema21 = float(prev["ema_21"])
+    rsi_val = float(curr["rsi"])
+
+    candle_range_pct = ((high_c - low_c) / low_c) * 100.0 if low_c > 0 else 0.0
+    if candle_range_pct > MAX_CANDLE_RANGE_PCT:
+        return None, f"Spike avoided (candle range {candle_range_pct:.2f}% > {MAX_CANDLE_RANGE_PCT}%)"
+
+    near_prev_close = abs((spot - prev_close) / prev_close) * 100.0 <= PULLBACK_EMA_TOL_PCT
+    near_21_ema = abs((spot - ema21) / ema21) * 100.0 <= PULLBACK_EMA_TOL_PCT
+
+    loc_ok = near_prev_close or near_21_ema
+    loc_desc = f"{open_type} near PrevClose/21EMA"
+
+    if not loc_ok:
+        return None, f"{open_type} waiting near PrevClose ({prev_close:.1f}) or 21EMA ({ema21:.1f}) | Spot:{spot:.1f}"
+
+    bull_cross = (prev_ema9 <= prev_ema21) and (ema9 > ema21)
+    bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
+    bull_aligned = (ema9 > ema21) and (spot > ema9)
+    bear_aligned = (ema9 < ema21) and (spot < ema9)
+
+    if macro_15m == "BULLISH" and (bull_cross or bull_aligned) and rsi_val >= RSI_CE_MIN:
+        mode_trig = "9x21 CrossUp" if bull_cross else "9/21 Trend+Pullback"
+        return "CE", f"CE Signal | {loc_desc} | 15m:BULLISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+
+    if macro_15m == "BEARISH" and (bear_cross or bear_aligned) and rsi_val <= RSI_PE_MAX:
+        mode_trig = "9x21 CrossDn" if bear_cross else "9/21 Trend+Pullback"
+        return "PE", f"PE Signal | {loc_desc} | 15m:BEARISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+
+    return None, (
+        f"Scan | Open:{open_type} Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | "
+        f"15m:{macro_15m} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+    )
+
+
+# =====================================================================
+# 5. ORDER SUBMISSION, POSITION & DAILY CIRCUIT BREAKERS
+# =====================================================================
+class ActiveOptionTrade:
+    def __init__(self, symbol: str, token: str, side: str, entry_price: float, qty: int, mode_tag: str):
+        self.symbol = symbol
+        self.token = token
+        self.side = side
+        self.entry_price = entry_price
+        self.qty = qty
+        self.mode_tag = mode_tag
+        self.entry_time = datetime.now(IST)
+        self.sl_price = round(entry_price * (1.0 - SL_PCT), 2)
+        self.target_price = round(entry_price * (1.0 + TARGET_PCT), 2)
+        self.breakeven_moved = False
+
+
+def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float) -> float:
+    try:
+        q = client.ltpData(exchange, symbol, token)
+        ltp = q.get("data", {}).get("ltp")
+        if ltp and float(ltp) > 0:
+            return float(ltp)
+    except Exception:
+        pass
+    return fallback
+
+
+def submit_order_with_book_tracking(
+    client: SmartConnect,
+    now_ist: datetime,
+    symbol: str,
+    token: str,
+    side: str,
+    entry_prem: float,
+    qty: int,
+    reason: str,
+    oi_info: str,
+) -> tuple[bool, str]:
+    req_margin = entry_prem * qty
+    avail_margin = get_available_margin(client)
+    has_sufficient_funds = True if avail_margin < 0 else (avail_margin >= req_margin)
+
+    if not PAPER_TRADING:
+        order_payload = {
+            "variety": "NORMAL",
+            "tradingsymbol": symbol,
+            "symboltoken": token,
+            "transactiontype": "BUY",
+            "exchange": OPTION_EXCHANGE,
+            "ordertype": "MARKET",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": "0",
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(qty),
+        }
+        try:
+            resp = client.placeOrder(order_payload)
+            logger.info(f"Broker placeOrder response: {resp}")
+            resp_str = str(resp).lower()
+            is_rejected = (
+                isinstance(resp, dict) and not resp.get("status", True)
+            ) or any(k in resp_str for k in ("reject", "insufficient", "margin", "fund"))
+
+            if is_rejected or not has_sufficient_funds:
+                status_tag = "REJECTED_INSUFFICIENT_FUNDS"
+                record_order_book(
+                    now_ist, symbol, side, "BUY", entry_prem, qty,
+                    status=status_tag,
+                    notes=f"Rejected due to funds | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | Resp:{resp} | {reason}"
+                )
+                if TRACK_REJECTED_IN_TRADES_BOOK:
+                    record_trade_book(
+                        now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
+                        0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
+                    )
+                send_tg(
+                    f"ORDER REJECTED (NO FUNDS) | {side} {symbol}\n"
+                    f"Req: Rs {req_margin:.0f} | Avail: Rs {avail_margin:.0f}\n"
+                    f"Order Book: {status_tag}\n"
+                    f"Resp: {resp}"
+                )
+                return False, status_tag
+
+            status_tag = "EXECUTED_LIVE"
+            record_order_book(
+                now_ist, symbol, side, "BUY", entry_prem, qty,
+                status=status_tag,
+                notes=f"{reason} | {oi_info} | Resp:{resp}"
+            )
+            return True, status_tag
+
+        except Exception as exc:
+            status_tag = "REJECTED_INSUFFICIENT_FUNDS"
+            record_order_book(
+                now_ist, symbol, side, "BUY", entry_prem, qty,
+                status=status_tag,
+                notes=f"Rejected/error (check funds): {exc} | {reason}"
+            )
+            if TRACK_REJECTED_IN_TRADES_BOOK:
+                record_trade_book(
+                    now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
+                    0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
+                )
+            send_tg(
+                f"ORDER REJECTED (NO FUNDS/ERR) | {side} {symbol}\n"
+                f"Error: {exc}\n"
+                f"Order Book: {status_tag}"
+            )
+            return False, status_tag
+
+    if not has_sufficient_funds:
+        status_tag = "REJECTED_INSUFFICIENT_FUNDS"
+        record_order_book(
+            now_ist,
