@@ -3,8 +3,8 @@ name: Nifty Algo Automation
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 3 * * 1-5'
-    - cron: '15 11 * * 1-5'
+    - cron: '15 3 * * 1-5'    # 08:45 AM IST (Morning Brief + Pre-market)
+    - cron: '15 11 * * 1-5'   # 04:45 PM IST (Evening Brief + Post-market)
 
 permissions:
   contents: write
@@ -12,6 +12,7 @@ permissions:
 jobs:
   run-nifty-algo:
     runs-on: ubuntu-latest
+    timeout-minutes: 420
 
     env:
       ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY || secrets.SMARTAPI_API_KEY }}
@@ -52,9 +53,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
           git add orders_book.csv trades_book.csv nifty_auto_itm_algo.log 2>/dev/null || true
           if ! git diff --staged --quiet; then
+            git pull --rebase origin main --autostash || true
             git commit -m "Update Nifty order & trade books [skip ci]"
             git push
           fi
