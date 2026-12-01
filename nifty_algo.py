@@ -1,14 +1,17 @@
+import os, requests
+print("TOP_LEVEL_HIT", len(os.getenv("TELEGRAM_BOT_TOKEN", "")), os.getenv("TELEGRAM_CHAT_ID", ""), flush=True)
+r = requests.post(f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN','')}/sendMessage", data={"chat_id": os.getenv("TELEGRAM_CHAT_ID",""), "text": "TOP_LEVEL_HIT"}, timeout=15)
+print("TOP_TG_STATUS", r.status_code, r.text, flush=True)
+
 import csv
 import html
 import logging
-import os
 import time
 from datetime import datetime, timedelta
 
 import pandas as pd
 import pyotp
 import pytz
-import requests
 from SmartApi import SmartConnect
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -45,31 +48,6 @@ SESSION = requests.Session()
 SESSION.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 })
-
-
-# =====================================================================
-# 0. STARTUP TELEGRAM DIAGNOSTIC CHECK (15-LINE CHECK)
-# =====================================================================
-def run_telegram_startup_check():
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-
-    print(f"CHECK START | Time: {now_str} | Token len: {len(token)} | Chat ID: {chat_id}", flush=True)
-
-    if not token or not chat_id:
-        print("TG RESPONSE | SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
-        return
-
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": f"15-line GitHub Actions check passed at {now_str}"},
-            timeout=20,
-        )
-        print(f"TG RESPONSE | HTTP {r.status_code} | Body: {r.text}", flush=True)
-    except Exception as exc:
-        print(f"TG RESPONSE | ERROR | {exc}", flush=True)
 
 
 # =====================================================================
@@ -272,4 +250,203 @@ def get_available_margin(client: SmartConnect) -> float:
         rms = client.rmsLimit()
         data = rms.get("data") if isinstance(rms, dict) else None
         if isinstance(data, dict):
-            for key in ("availablecash
+            for key in ("availablecash", "net"):
+                if key in data and data[key] is not None:
+                    return float(data[key])
+    except Exception:
+        pass
+    return -1.0
+
+
+def load_nifty_options_master() -> pd.DataFrame:
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    resp = SESSION.get(url, timeout=30)
+    resp.raise_for_status()
+    df = pd.DataFrame(resp.json())
+    nifty_df = df[(df["name"] == "NIFTY") & (df["instrumenttype"] == "OPTIDX")].copy()
+    nifty_df["strike"] = pd.to_numeric(nifty_df["strike"], errors="coerce")
+    nifty_df["expiry_dt"] = pd.to_datetime(nifty_df["expiry"], format="%d%b%Y", errors="coerce")
+    today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    nifty_df = nifty_df[nifty_df["expiry_dt"] >= today_start].sort_values("expiry_dt")
+    return nifty_df
+
+
+def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5) -> pd.DataFrame:
+    now_ist = datetime.now(IST)
+    from_dt = (now_ist - timedelta(days=days)).strftime("%Y-%m-%d 09:15")
+    to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
+
+    res = client.getCandleData({
+        "exchange": NIFTY_EXCHANGE,
+        "symboltoken": token,
+        "interval": interval,
+        "fromdate": from_dt,
+        "todate": to_dt,
+    })
+    rows = res.get("data") if isinstance(res, dict) else None
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
+
+
+def send_previous_day_summary(client: SmartConnect):
+    df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
+    if df_15m.empty:
+        send_tg("Previous Day Data Check: Candle data nahi mila.")
+        return
+
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str].copy()
+
+    if prev_df.empty:
+        send_tg("Previous Day Data Check: Pichle din ka data available nahi hai.")
+        return
+
+    prev_df["day_str"] = prev_df["timestamp"].dt.strftime("%Y-%m-%d")
+    last_day = prev_df["day_str"].iloc[-1]
+    day_candles = prev_df[prev_df["day_str"] == last_day]
+
+    day_open = float(day_candles.iloc[0]["open"])
+    day_high = float(day_candles["high"].max())
+    day_low = float(day_candles["low"].min())
+    day_close = float(day_candles.iloc[-1]["close"])
+
+    chg_pts = day_close - day_open
+    chg_pct = (chg_pts / day_open) * 100.0 if day_open > 0 else 0.0
+
+    if abs(chg_pct) < 0.25:
+        trend_tag = "SIDEWAYS"
+    elif chg_pct >= 0.25:
+        trend_tag = "UP"
+    else:
+        trend_tag = "DOWN"
+
+    msg = (
+        f"Nifty Previous Day Summary ({last_day})\n"
+        f"Trend: {trend_tag} ({chg_pts:+.1f} pts | {chg_pct:+.2f}%)\n"
+        f"Open: {day_open:.2f} | High: {day_high:.2f}\n"
+        f"Low: {day_low:.2f} | Close: {day_close:.2f}"
+    )
+    send_tg(msg)
+
+
+def get_india_vix(client: SmartConnect) -> float:
+    try:
+        q = client.ltpData(NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
+        val = q.get("data", {}).get("ltp")
+        if val and float(val) > 0:
+            return float(val)
+    except Exception:
+        pass
+    return 15.0
+
+
+def build_global_and_metals_snapshot() -> str:
+    tickers = {
+        "S&P 500 (US)": "^GSPC",
+        "Nasdaq (US)": "^IXIC",
+        "Dow Jones (US)": "^DJI",
+        "Nikkei 225 (Japan)": "^N225",
+        "Hang Seng (HK)": "^HSI",
+        "Gold Global ($/oz)": "GC=F",
+        "Silver Global ($/oz)": "SI=F",
+        "Gold BeES (NSE)": "GOLDBEES.NS",
+        "Silver BeES (NSE)": "SILVERBEES.NS",
+        "Brent Crude ($)": "BZ=F",
+        "Dollar Index (DXY)": "DX-Y.NYB",
+        "USD / INR": "INR=X",
+    }
+    try:
+        import yfinance as yf
+    except Exception:
+        return "Global/Metals snapshot unavailable (yfinance not installed)"
+
+    lines = []
+    for label, sym in tickers.items():
+        try:
+            hist = yf.Ticker(sym).history(period="5d")
+            if len(hist) >= 2:
+                prev_close = float(hist["Close"].iloc[-2])
+                latest = float(hist["Close"].iloc[-1])
+                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
+                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
+            elif len(hist) == 1:
+                latest = float(hist["Close"].iloc[-1])
+                lines.append(f"• {label}: {latest:.2f}")
+            else:
+                lines.append(f"• {label}: N/A")
+        except Exception:
+            lines.append(f"• {label}: N/A")
+    return "\n".join(lines)
+
+
+def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, sent_tags: set[str]):
+    mins_from_0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
+    mins_from_1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
+
+    tag = None
+    if 0 <= mins_from_0845 <= 20:
+        tag = f"MORNING_0845_{now_ist.strftime('%Y-%m-%d')}"
+    elif 0 <= mins_from_1645 <= 20:
+        tag = f"EVENING_1645_{now_ist.strftime('%Y-%m-%d')}"
+
+    if not tag or tag in sent_tags:
+        return
+
+    sent_tags.add(tag)
+    session_label = "08:45 AM MORNING BRIEF" if "MORNING" in tag else "04:45 PM EVENING BRIEF"
+    vix_str = "N/A"
+    if client is not None:
+        try:
+            vix_str = f"{get_india_vix(client):.2f}"
+        except Exception:
+            vix_str = "N/A"
+
+    global_info = build_global_and_metals_snapshot()
+
+    msg = (
+        f"{session_label} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\n"
+        f"India VIX: {vix_str}\n"
+        f"----------------------------------\n"
+        f"GLOBAL, GOLD/SILVER & CUES:\n"
+        f"{global_info}"
+    )
+    send_tg(msg)
+
+
+def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
+    try:
+        if hasattr(client, "getOptionChain"):
+            oc = client.getOptionChain("NIFTY", "")
+            data = oc.get("data") if isinstance(oc, dict) else None
+            if isinstance(data, list) and len(data) > 0:
+                ce_oi = sum(float(x.get("ce", {}).get("oi", 0) or 0) for x in data)
+                pe_oi = sum(float(x.get("pe", {}).get("oi", 0) or 0) for x in data)
+                if ce_oi > 0:
+                    pcr = pe_oi / ce_oi
+                    if side == "CE" and pcr < PCR_CE_MIN:
+                        return False, f"PCR {pcr:.2f} < {PCR_CE_MIN} blocks CE"
+                    if side == "PE" and pcr > PCR_PE_MAX:
+                        return False, f"PCR {pcr:.2f} > {PCR_PE_MAX} blocks PE"
+                    return True, f"PCR:{pcr:.2f} (CE_OI:{int(ce_oi)}, PE_OI:{int(pe_oi)})"
+    except Exception as exc:
+        logger.debug(f"Option chain OI check fallback: {exc}")
+    return True, "PCR/OI:Fallback_OK"
+
+
+def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
+    if nifty_df.empty:
+        return None
+
+    atm = round(spot / 50) * 50
+    target_strike = (atm - FALLBACK_ITM_OFFSET) if side == "CE" else (atm + FALLBACK_ITM_OFFSET)
+    suffix = "CE" if side == "CE" else "PE"
+
+    nearest_exp = nifty_df["expiry_dt"].iloc[0]
+    exp_df = nifty_df[nifty_df["expiry_
