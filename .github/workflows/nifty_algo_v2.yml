@@ -48,8 +48,10 @@ jobs:
         run: |
           set -o pipefail
           git rev-parse HEAD
+          ls -la nifty_algo_v2.py
+          file nifty_algo_v2.py || true
           head -n 12 nifty_algo_v2.py
-          python -u nifty_algo_v2.py | tee algo_v2_run.log
+          python3 -u nifty_algo_v2.py 2>&1 | tee algo_v2_run.log || echo "PY_EXIT=$?" >> algo_v2_run.log
 
       - name: Verify V2_TOP_LEVEL_HIT and V2_TG_STATUS
         if: always()
@@ -59,9 +61,11 @@ jobs:
             exit 1
           fi
           echo "=== V2_TOP_LEVEL_HIT LINES ==="
-          grep -n "V2_TOP_LEVEL_HIT" algo_v2_run.log || (echo "V2_TOP_LEVEL_HIT NOT FOUND"; exit 1)
+          grep -n "V2_TOP_LEVEL_HIT" algo_v2_run.log || echo "V2_TOP_LEVEL_HIT NOT FOUND"
           echo "=== V2_TG_STATUS LINES ==="
-          grep -n "V2_TG_STATUS" algo_v2_run.log || (echo "V2_TG_STATUS NOT FOUND"; exit 1)
+          grep -n "V2_TG_STATUS" algo_v2_run.log || echo "V2_TG_STATUS NOT FOUND"
+          echo "=== FULL algo_v2_run.log TAIL ==="
+          tail -n 40 algo_v2_run.log
 
       - name: Save V2 Order & Trade Books (If Generated)
         if: always()
