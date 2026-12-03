@@ -3,8 +3,8 @@ name: Nifty Algo Automation V2
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 3 * * 1-5'    # 08:45 AM IST (Morning Brief + Pre-market)
-    - cron: '15 11 * * 1-5'   # 04:45 PM IST (Evening Brief + Post-market)
+    - cron: '15 3 * * 1-5' # 08:45 AM IST (Morning Brief + Pre-market)
+    - cron: '15 11 * * 1-5' # 04:45 PM IST (Evening Brief + Post-market)
 
 permissions:
   contents: write
@@ -125,7 +125,6 @@ jobs:
           VIX_MAX = 24.0
           PCR_CE_MIN = 0.90
           PCR_PE_MAX = 1.10
-
           SL_PCT = 0.075
           TARGET_PCT = 0.215
           BREAKEVEN_TRIGGER_PCT = 0.09
@@ -145,7 +144,6 @@ jobs:
           )
           logger = logging.getLogger("NiftyAutoITMAlgoV2")
 
-
           def send_tg(msg: str):
               logger.info(msg.replace("\n", " | "))
               if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -160,7 +158,6 @@ jobs:
                   except requests.RequestException as exc:
                       logger.error(f"Telegram send error: {exc}")
 
-
           def append_csv(filepath: str, headers: list[str], row: dict):
               exists = os.path.isfile(filepath)
               with open(filepath, "a", newline="", encoding="utf-8") as f:
@@ -169,20 +166,38 @@ jobs:
                       w.writeheader()
                   w.writerow(row)
 
-
           def record_order_book(now_ist, symbol, side, action, price, qty, status, notes):
               append_csv(
                   ORDERS_BOOK_FILE,
                   ["timestamp", "symbol", "side", "action", "price", "qty", "status", "notes"],
-                  {"timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"), "symbol": symbol, "side": side, "action": action, "price": round(price, 2), "qty": qty, "status": status, "notes": notes},
+                  {
+                      "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+                      "symbol": symbol,
+                      "side": side,
+                      "action": action,
+                      "price": round(price, 2),
+                      "qty": qty,
+                      "status": status,
+                      "notes": notes,
+                  },
               )
-
 
           def record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag):
               append_csv(
                   TRADES_BOOK_FILE,
                   ["entry_time", "exit_time", "symbol", "side", "qty", "entry_price", "exit_price", "pnl", "exit_reason", "mode_tag"],
-                  {"entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"), "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"), "symbol": symbol, "side": side, "qty": qty, "entry_price": round(entry_price, 2), "exit_price": round(exit_price, 2), "pnl": round(pnl, 2), "exit_reason": exit_reason, "mode_tag": mode_tag},
+                  {
+                      "entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "symbol": symbol,
+                      "side": side,
+                      "qty": qty,
+                      "entry_price": round(entry_price, 2),
+                      "exit_price": round(exit_price, 2),
+                      "pnl": round(pnl, 2),
+                      "exit_reason": exit_reason,
+                      "mode_tag": mode_tag,
+                  },
               )
           EOF
 
@@ -198,7 +213,6 @@ jobs:
                   raise RuntimeError(f"SmartAPI login failed: {session}")
               return client
 
-
           def get_available_margin(client: SmartConnect) -> float:
               try:
                   rms = client.rmsLimit()
@@ -211,7 +225,6 @@ jobs:
                   pass
               return -1.0
 
-
           def load_nifty_options_master() -> pd.DataFrame:
               url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
               df = pd.DataFrame(SESSION.get(url, timeout=30).json())
@@ -220,7 +233,6 @@ jobs:
               ndf["expiry_dt"] = pd.to_datetime(ndf["expiry"], format="%d%b%Y", errors="coerce")
               today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
               return ndf[ndf["expiry_dt"] >= today_start].sort_values("expiry_dt")
-
 
           def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5) -> pd.DataFrame:
               now_ist = datetime.now(IST)
@@ -233,13 +245,12 @@ jobs:
               })
               rows = res.get("data") if isinstance(res, dict) else None
               if not rows:
-                  return pd.DataFrame()
+                  return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
               df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
               for c in ["open", "high", "low", "close", "volume"]:
                   df[c] = pd.to_numeric(df[c], errors="coerce")
               df["timestamp"] = pd.to_datetime(df["timestamp"])
               return df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
-
 
           def get_india_vix(client: SmartConnect) -> float:
               try:
@@ -249,7 +260,6 @@ jobs:
               except Exception:
                   pass
               return 15.0
-
 
           def build_global_snapshot() -> str:
               try:
@@ -270,7 +280,6 @@ jobs:
                       pass
               return "\n".join(out) or "N/A"
 
-
           def send_scheduled_brief_if_due(client, now_ist: datetime, sent_tags: set[str]):
               m0845 = (now_ist.hour * 60 + now_ist.minute) - (8 * 60 + 45)
               m1645 = (now_ist.hour * 60 + now_ist.minute) - (16 * 60 + 45)
@@ -285,7 +294,6 @@ jobs:
               vix_s = f"{get_india_vix(client):.2f}" if client else "N/A"
               send_tg(f"{'08:45 AM MORNING BRIEF' if 'MORNING' in tag else '04:45 PM EVENING BRIEF'} ({now_ist.strftime('%d-%b-%Y %I:%M %p IST')})\nIndia VIX: {vix_s}\n{build_global_snapshot()}")
 
-
           def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
               o = df.copy()
               o["ema_9"] = o["close"].ewm(span=EMA_FAST, adjust=False).mean()
@@ -296,13 +304,11 @@ jobs:
               o["rsi"] = (100 - (100 / (1 + (g / l.replace(0, pd.NA))))).fillna(50.0)
               return o
 
-
           def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
               if df_15m.empty or len(df_15m) < 25:
                   return "NEUTRAL"
               last = add_indicators(df_15m).iloc[-1]
               return "BULLISH" if last["ema_9"] > last["ema_21"] else ("BEARISH" if last["ema_9"] < last["ema_21"] else "NEUTRAL")
-
 
           def select_itm_contract(nifty_df: pd.DataFrame, spot: float, side: str):
               if nifty_df.empty:
@@ -321,7 +327,6 @@ jobs:
                       return r
               return None
 
-
           class ActiveTrade:
               def __init__(self, symbol, token, side, entry_price, qty, mode_tag):
                   self.symbol, self.token, self.side = symbol, token, side
@@ -330,7 +335,6 @@ jobs:
                   self.sl_price = round(entry_price * (1.0 - SL_PCT), 2)
                   self.target_price = round(entry_price * (1.0 + TARGET_PCT), 2)
                   self.breakeven_moved = False
-
 
           def run_algo():
               qty = LOT_QTY * LOTS_PER_TRADE
@@ -364,49 +368,4 @@ jobs:
                   try:
                       df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
                       macro = get_macro_trend_15m(df_15m)
-                      if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
-                          send_tg(f"Heartbeat ({now.strftime('%H:%M')}) | 15m:{macro} | Pos:{trade.symbol if trade else 'FLAT'}")
-                          last_hb = now
-                  except Exception as exc:
-                      logger.exception(f"Loop error: {exc}")
-                  time.sleep(SCAN_INTERVAL_SEC)
-
-
-          if __name__ == "__main__":
-              run_algo()
-          EOF
-
-      - name: Execute Nifty Algo V2 Script
-        run: |
-          set -o pipefail
-          git rev-parse HEAD
-          ls -la nifty_algo_v2.py
-          file nifty_algo_v2.py || true
-          head -n 12 nifty_algo_v2.py
-          python3 -u nifty_algo_v2.py 2>&1 | tee algo_v2_run.log || echo "PY_EXIT=$?" >> algo_v2_run.log
-
-      - name: Verify V2_TOP_LEVEL_HIT and V2_TG_STATUS
-        if: always()
-        run: |
-          if [ ! -f algo_v2_run.log ]; then
-            echo "MISSING algo_v2_run.log"
-            exit 1
-          fi
-          echo "=== V2_TOP_LEVEL_HIT LINES ==="
-          grep -n "V2_TOP_LEVEL_HIT" algo_v2_run.log || echo "V2_TOP_LEVEL_HIT NOT FOUND"
-          echo "=== V2_TG_STATUS LINES ==="
-          grep -n "V2_TG_STATUS" algo_v2_run.log || echo "V2_TG_STATUS NOT FOUND"
-          echo "=== FULL algo_v2_run.log TAIL ==="
-          tail -n 40 algo_v2_run.log
-
-      - name: Save V2 Order & Trade Books (If Generated)
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add orders_book_v2.csv trades_book_v2.csv nifty_auto_itm_algo_v2.log 2>/dev/null || true
-          if ! git diff --staged --quiet; then
-            git pull --rebase origin main --autostash || true
-            git commit -m "Update Nifty V2 order & trade books [skip ci]"
-            git push
-          fi
+                      if (now - last_
