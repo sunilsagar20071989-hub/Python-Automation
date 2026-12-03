@@ -38,7 +38,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install smartapi-python pyotp pandas requests pyTelegramBotAPI pytz ta logzero yfinance
+          pip install smartapi-python websocket-client pyotp pandas requests pyTelegramBotAPI pytz ta logzero yfinance
 
       - name: Write nifty_algo_v2.py (Part 1)
         run: |
@@ -365,48 +365,4 @@ jobs:
                       df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
                       macro = get_macro_trend_15m(df_15m)
                       if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
-                          send_tg(f"Heartbeat ({now.strftime('%H:%M')}) | 15m:{macro} | Pos:{trade.symbol if trade else 'FLAT'}")
-                          last_hb = now
-                  except Exception as exc:
-                      logger.exception(f"Loop error: {exc}")
-                  time.sleep(SCAN_INTERVAL_SEC)
-
-
-          if __name__ == "__main__":
-              run_algo()
-          EOF
-
-      - name: Execute Nifty Algo V2 Script
-        run: |
-          set -o pipefail
-          git rev-parse HEAD
-          ls -la nifty_algo_v2.py
-          file nifty_algo_v2.py || true
-          head -n 12 nifty_algo_v2.py
-          python3 -u nifty_algo_v2.py 2>&1 | tee algo_v2_run.log || echo "PY_EXIT=$?" >> algo_v2_run.log
-
-      - name: Verify V2_TOP_LEVEL_HIT and V2_TG_STATUS
-        if: always()
-        run: |
-          if [ ! -f algo_v2_run.log ]; then
-            echo "MISSING algo_v2_run.log"
-            exit 1
-          fi
-          echo "=== V2_TOP_LEVEL_HIT LINES ==="
-          grep -n "V2_TOP_LEVEL_HIT" algo_v2_run.log || echo "V2_TOP_LEVEL_HIT NOT FOUND"
-          echo "=== V2_TG_STATUS LINES ==="
-          grep -n "V2_TG_STATUS" algo_v2_run.log || echo "V2_TG_STATUS NOT FOUND"
-          echo "=== FULL algo_v2_run.log TAIL ==="
-          tail -n 40 algo_v2_run.log
-
-      - name: Save V2 Order & Trade Books (If Generated)
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add orders_book_v2.csv trades_book_v2.csv nifty_auto_itm_algo_v2.log 2>/dev/null || true
-          if ! git diff --staged --quiet; then
-            git pull --rebase origin main --autostash || true
-            git commit -m "Update Nifty V2 order & trade books [skip ci]"
-            git push
-          fi
+                          send_tg(f"Heartbeat ({now.strftime('%H:%M')}) | 15m:{macro
