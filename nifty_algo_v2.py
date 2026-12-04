@@ -257,6 +257,7 @@ def connect_smartapi() -> SmartConnect:
     if not session or not session.get("status"):
         raise RuntimeError(f"SmartAPI login failed: {session}")
     logger.info("SmartAPI session active.")
+    verify_smartapi_link(client, session)
     return client
 
 def verify_smartapi_link(smart_obj, session_data=None):
