@@ -259,6 +259,31 @@ def connect_smartapi() -> SmartConnect:
     logger.info("SmartAPI session active.")
     return client
 
+def verify_smartapi_link(smart_obj, session_data=None):
+    has_jwt = bool(
+        (isinstance(session_data, dict) and session_data.get("data", {}).get("jwtToken"))
+        or getattr(smart_obj, "access_token", None)
+    )
+    if not has_jwt:
+        print("API_LINK_STATUS: NOT_CONNECTED (no active jwtToken)", flush=True)
+        return False
+
+    print("API_LINK_STATUS: SESSION_ACTIVE (jwtToken present)", flush=True)
+
+    # Optional: Nifty 50 spot LTP check (exchange="NSE", tradingsymbol="Nifty 50", symboltoken="99926000")
+    try:
+        ltp_resp = smart_obj.ltpData("NSE", "Nifty 50", "99926000")
+        ltp_val = (ltp_resp or {}).get("data", {}).get("ltp")
+        if ltp_val is not None:
+            print(f"API_DATA_STATUS: OK (Nifty LTP={ltp_val})", flush=True)
+            return True
+        msg = (ltp_resp or {}).get("message") or "empty LTP response"
+        print(f"API_DATA_STATUS: PARTIAL/ISSUE ({msg})", flush=True)
+    except Exception as exc:
+        print(f"API_DATA_STATUS: ERROR ({type(exc).__name__}: {exc})", flush=True)
+
+    return False
+
 
 def get_available_margin(client: SmartConnect) -> float:
     try:
