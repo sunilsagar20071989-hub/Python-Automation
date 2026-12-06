@@ -120,9 +120,6 @@ RSI_PE_MAX = 40.0
 VIX_MIN = 10.0
 VIX_MAX = 24.0
 
-PCR_CE_MIN = 0.90
-PCR_PE_MAX = 1.10
-
 # Per-Trade Risk / Reward & Breakeven (%)
 SL_PCT = 0.075                        # 7.5% Stop Loss on premium
 TARGET_PCT = 0.215                    # 21.50% Target on premium
@@ -945,35 +942,31 @@ def run_algo():
                     last_status = reason
 
                     if side in ("CE", "PE"):
-                        oi_ok, oi_info = check_oi_and_pcr(client, side)
-                        if not oi_ok:
-                            last_status = f"{side} rejected by {oi_info}"
+                        spot = float(df_sig.iloc[-1]["close"])
+                        contract = select_itm_060_contract(nifty_df, spot, side)
+                        if not contract:
+                            send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
                         else:
-                            spot = float(df_sig.iloc[-1]["close"])
-                            contract = select_itm_060_contract(nifty_df, spot, side)
-                            if not contract:
-                                send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
-                            else:
-                                sym = contract["symbol"]
-                                tok = str(contract["token"])
-                                fallback_prem = 165.0 if side == "CE" else 160.0
-                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
+                            sym = contract["symbol"]
+                            tok = str(contract["token"])
+                            fallback_prem = 165.0 if side == "CE" else 160.0
+                            entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
 
-                                accepted, status_tag = submit_order_with_book_tracking(
-                                    client, now, sym, tok, side, entry_prem, qty, reason, oi_info
+                            accepted, status_tag = submit_order_with_book_tracking(
+                                client, now, sym, tok, side, entry_prem, qty, reason, "PCR:Disabled"
+                            )
+                            if accepted:
+                                trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
+                                last_trade_dt = now
+                                trades_today += 1
+                                send_tg(
+                                    f"ENTRY ({side}) {sym} [{status_tag}]\n"
+                                    f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
+                                    f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
+                                    f"{reason} | PCR:Disabled"
                                 )
-                                if accepted:
-                                    trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
-                                    last_trade_dt = now
-                                    trades_today += 1
-                                    send_tg(
-                                        f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                        f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
-                                        f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
-                                        f"{reason} | {oi_info}"
-                                    )
-                                elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
+                            elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
+                                last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
 
             logger.info(last_status)
 
