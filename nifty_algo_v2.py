@@ -247,7 +247,25 @@ def record_trade_book(
 # =====================================================================
 # 3. BROKER, MARKET DATA & OPTION CHAIN HELPERS
 # =====================================================================
-def connect_smartapi() -> SmartConnect:
+def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
+    for attempt in range(retries):
+        try:
+            res = fn(*args, **kwargs)
+            if isinstance(res, dict) and res.get("status") is False:
+                msg = str(res.get("message", "")).lower()
+                if "exceeding access rate" in msg or "rate" in msg:
+                    time.sleep(delay * (attempt + 1))
+                    continue
+            return res
+        except Exception as e:
+            err = str(e).lower()
+            if "exceeding access rate" in err or "couldn't parse the json" in err:
+                time.sleep(delay * (attempt + 1))
+            else:
+                raise
+    return None
+    
+    def connect_smartapi() -> SmartConnect:
     client = SmartConnect(api_key=API_KEY)
     totp_code = pyotp.TOTP(TOTP_SECRET).now()
     session = client.generateSession(CLIENT_CODE, MPIN, totp_code)
