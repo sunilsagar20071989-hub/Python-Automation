@@ -264,16 +264,18 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
             else:
                 raise
     return None
-    
-    def connect_smartapi() -> SmartConnect:
+
+
+def connect_smartapi() -> SmartConnect:
     client = SmartConnect(api_key=API_KEY)
     totp_code = pyotp.TOTP(TOTP_SECRET).now()
-    session = client.generateSession(CLIENT_CODE, MPIN, totp_code)
+    session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
         raise RuntimeError(f"SmartAPI login failed: {session}")
     logger.info("SmartAPI session active.")
     verify_smartapi_link(client, session)
     return client
+
 
 def verify_smartapi_link(smart_obj, session_data=None):
     has_jwt = bool(
@@ -288,7 +290,7 @@ def verify_smartapi_link(smart_obj, session_data=None):
 
     # Optional: Nifty 50 spot LTP check (exchange="NSE", tradingsymbol="Nifty 50", symboltoken="99926000")
     try:
-        ltp_resp = smart_obj.ltpData("NSE", "Nifty 50", "99926000")
+        ltp_resp = safe_api_call(smart_obj.ltpData, "NSE", "Nifty 50", "99926000")
         ltp_val = (ltp_resp or {}).get("data", {}).get("ltp")
         if ltp_val is not None:
             print(f"API_DATA_STATUS: OK (Nifty LTP={ltp_val})", flush=True)
@@ -303,7 +305,7 @@ def verify_smartapi_link(smart_obj, session_data=None):
 
 def get_available_margin(client: SmartConnect) -> float:
     try:
-        rms = client.rmsLimit()
+        rms = safe_api_call(client.rmsLimit)
         data = rms.get("data") if isinstance(rms, dict) else None
         if isinstance(data, dict):
             for key in ("availablecash", "net"):
@@ -333,14 +335,15 @@ def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5
     to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
 
     res = safe_api_call(
-            client.getCandleData,
-            {
-                "exchange": NIFTY_EXCHANGE,
-                "symboltoken": token,
-                "interval": interval,
-                "fromdate": from_dt,
-                "todate": to_dt,
-            },)
+        client.getCandleData,
+        {
+            "exchange": NIFTY_EXCHANGE,
+            "symboltoken": token,
+            "interval": interval,
+            "fromdate": from_dt,
+            "todate": to_dt,
+        },
+    )
     rows = res.get("data") if isinstance(res, dict) else None
     if not rows:
         return pd.DataFrame()
@@ -396,8 +399,8 @@ def send_previous_day_summary(client: SmartConnect):
 
 def get_india_vix(client: SmartConnect) -> float:
     try:
-        q = client.ltpData(NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
-        val = q.get("data", {}).get("ltp")
+        q = safe_api_call(client.ltpData, NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
+        val = (q or {}).get("data", {}).get("ltp")
         if val and float(val) > 0:
             return float(val)
     except Exception:
@@ -481,7 +484,7 @@ def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, 
 def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
     try:
         if hasattr(client, "getOptionChain"):
-            oc = client.getOptionChain("NIFTY", "")
+            oc = safe_api_call(client.getOptionChain, "NIFTY", "")
             data = oc.get("data") if isinstance(oc, dict) else None
             if isinstance(data, list) and len(data) > 0:
                 ce_oi = sum(float(x.get("ce", {}).get("oi", 0) or 0) for x in data)
@@ -535,7 +538,6 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
             return row
 
     return None
-
 
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE
