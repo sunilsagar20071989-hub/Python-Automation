@@ -314,13 +314,15 @@ def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5
     from_dt = (now_ist - timedelta(days=days)).strftime("%Y-%m-%d 09:15")
     to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
 
-    res = client.getCandleData({
-        "exchange": NIFTY_EXCHANGE,
-        "symboltoken": token,
-        "interval": interval,
-        "fromdate": from_dt,
-        "todate": to_dt,
-    })
+    res = safe_api_call(
+            client.getCandleData,
+            {
+                "exchange": NIFTY_EXCHANGE,
+                "symboltoken": token,
+                "interval": interval,
+                "fromdate": from_dt,
+                "todate": to_dt,
+            },)
     rows = res.get("data") if isinstance(res, dict) else None
     if not rows:
         return pd.DataFrame()
