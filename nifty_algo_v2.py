@@ -265,9 +265,14 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
                 raise
     return None
 
-
 def connect_smartapi() -> SmartConnect:
-    client = SmartConnect(api_key=API_KEY)
+    try:
+        client = SmartConnect(api_key=API_KEY, timeout=25)
+    except TypeError:
+        client = SmartConnect(api_key=API_KEY)
+        if getattr(client, "timeout", None) is not None:
+            client.timeout = 25
+
     totp_code = pyotp.TOTP(TOTP_SECRET).now()
     session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
