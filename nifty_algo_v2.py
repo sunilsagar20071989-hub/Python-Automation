@@ -401,10 +401,13 @@ def get_india_vix(client: SmartConnect) -> float:
     try:
         q = safe_api_call(client.ltpData, NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
         val = (q or {}).get("data", {}).get("ltp")
-        if val and float(val) > 0:
-            return float(val)
-    except Exception:
-        pass
+        if val is not None:
+            vix_val = float(val)
+            if 5.0 <= vix_val <= 60.0:
+                return vix_val
+            logger.warning(f"Abnormal VIX value ignored: {vix_val} (check INDIA_VIX_TOKEN)")
+    except Exception as exc:
+        logger.debug(f"VIX fetch fallback: {exc}")
     return 15.0
 
 
