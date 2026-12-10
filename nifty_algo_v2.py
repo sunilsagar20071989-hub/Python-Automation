@@ -412,6 +412,8 @@ def get_india_vix(client: SmartConnect) -> float:
 
 
 def build_global_and_metals_snapshot() -> str:
+    import math
+
     tickers = {
         "S&P 500 (US)": "^GSPC",
         "Nasdaq (US)": "^IXIC",
@@ -435,14 +437,24 @@ def build_global_and_metals_snapshot() -> str:
     for label, sym in tickers.items():
         try:
             hist = yf.Ticker(sym).history(period="5d")
-            if len(hist) >= 2:
-                prev_close = float(hist["Close"].iloc[-2])
-                latest = float(hist["Close"].iloc[-1])
-                chg_pct = ((latest - prev_close) / prev_close) * 100.0 if prev_close else 0.0
-                lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
-            elif len(hist) == 1:
-                latest = float(hist["Close"].iloc[-1])
-                lines.append(f"• {label}: {latest:.2f}")
+            closes = hist["Close"].dropna() if (hist is not None and not hist.empty and "Close" in hist) else pd.Series(dtype=float)
+
+            if len(closes) >= 2:
+                prev_close = float(closes.iloc[-2])
+                latest = float(closes.iloc[-1])
+                if math.isfinite(latest) and math.isfinite(prev_close) and prev_close != 0:
+                    chg_pct = ((latest - prev_close) / prev_close) * 100.0
+                    lines.append(f"• {label}: {latest:.2f} ({chg_pct:+.2f}%)")
+                elif math.isfinite(latest):
+                    lines.append(f"• {label}: {latest:.2f}")
+                else:
+                    lines.append(f"• {label}: N/A")
+            elif len(closes) == 1:
+                latest = float(closes.iloc[-1])
+                if math.isfinite(latest):
+                    lines.append(f"• {label}: {latest:.2f}")
+                else:
+                    lines.append(f"• {label}: N/A")
             else:
                 lines.append(f"• {label}: N/A")
         except Exception:
