@@ -571,9 +571,11 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
-    if df_15m.empty or len(df_15m) < 25:
+    if df_15m is None or df_15m.empty or len(df_15m) < 25:
         return "NEUTRAL"
     ind_15m = add_indicators(df_15m)
+    if len(ind_15m) < 1:
+        return "NEUTRAL"
     last_15m = ind_15m.iloc[-1]
     ema9_15m = float(last_15m["ema_9"])
     ema21_15m = float(last_15m["ema_21"])
@@ -585,15 +587,29 @@ def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
 
 
 def classify_opening_and_prev_close(df_15m: pd.DataFrame, now_ist: datetime):
+    if df_15m is None or df_15m.empty or "timestamp" not in df_15m.columns:
+        return "UNKNOWN", None, None
+
+    ts = pd.to_datetime(df_15m["timestamp"], errors="coerce")
+    valid_mask = ts.notna()
+    if not valid_mask.any():
+        return "UNKNOWN", None, None
+
+    work_df = df_15m.loc[valid_mask].copy()
+    work_df["_ts"] = ts.loc[valid_mask]
+
     today_str = now_ist.strftime("%Y-%m-%d")
-    today_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") == today_str]
-    prev_df = df_15m[df_15m["timestamp"].dt.strftime("%Y-%m-%d") < today_str]
+    today_df = work_df[work_df["_ts"].dt.strftime("%Y-%m-%d") == today_str]
+    prev_df = work_df[work_df["_ts"].dt.strftime("%Y-%m-%d") < today_str]
 
     if today_df.empty or prev_df.empty:
         return "UNKNOWN", None, None
 
     prev_close = float(prev_df.iloc[-1]["close"])
     day_open = float(today_df.iloc[0]["open"])
+    if prev_close <= 0:
+        return "UNKNOWN", None, None
+
     gap_pct = ((day_open - prev_close) / prev_close) * 100.0
 
     if abs(gap_pct) <= FLAT_OPEN_PCT:
@@ -612,8 +628,10 @@ def evaluate_entry_conditions(
     vix: float,
     now_ist: datetime,
 ):
-    if df_15m.empty or len(df_15m) < 25 or df_sig.empty or len(df_sig) < 25:
-        return None, "Insufficient candle history"
+    n_15m = 0 if df_15m is None or df_15m.empty else len(df_15m)
+    n_sig = 0 if df_sig is None or df_sig.empty else len(df_sig)
+    if n_15m < 25 or n_sig < 25:
+        return None, f"Insufficient candle history (15m={n_15m}, sig={n_sig})"
 
     if not (VIX_MIN <= vix <= VIX_MAX):
         return None, f"VIX {vix:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
@@ -627,6 +645,9 @@ def evaluate_entry_conditions(
         return None, "Prev close / opening data unavailable"
 
     ind_sig = add_indicators(df_sig)
+    if ind_sig is None or len(ind_sig) < 2:
+        return None, "Insufficient indicator rows"
+
     curr = ind_sig.iloc[-1]
     prev = ind_sig.iloc[-2]
 
@@ -644,10 +665,15 @@ def evaluate_entry_conditions(
         return None, f"Spike avoided (candle range {candle_range_pct:.2f}% > {MAX_CANDLE_RANGE_PCT}%)"
 
     near_prev_close = abs((spot - prev_close) / prev_close) * 100.0 <= PULLBACK_EMA_TOL_PCT
-    near_21_ema = abs((spot - ema21) / ema21) * 100.0 <= PULLBACK_EMA_TOL_PCT
+    near_21_ema = abs((spot - ema21) / ema21) * 100.0 <= PULLBACK_EMA_TOL_PCT if ema21 > 0 else False
 
     loc_ok = near_prev_close or near_21_ema
-    loc_desc = f"{open_type} near PrevClose/21EMA"
+    if near_prev_close and near_21_ema:
+        loc_desc = f"{open_type} near PrevClose & 21EMA"
+    elif near_prev_close:
+        loc_desc = f"{open_type} near PrevClose"
+    else:
+        loc_desc = f"{open_type} near 21EMA"
 
     if not loc_ok:
         return None, f"{open_type} waiting near PrevClose ({prev_close:.1f}) or 21EMA ({ema21:.1f}) | Spot:{spot:.1f}"
@@ -669,7 +695,6 @@ def evaluate_entry_conditions(
         f"Scan | Open:{open_type} Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | "
         f"15m:{macro_15m} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
     )
-
 
 # =====================================================================
 # 5. ORDER SUBMISSION, POSITION & DAILY CIRCUIT BREAKERS
