@@ -73,7 +73,6 @@ def build_summary(
             trades_df = pd.DataFrame()
             print(f"[WARN] {trades_csv} padhne mein error: {exc}")
 
-    # 1. Rejected Orders from orders_book_v2.csv
     rejected_count = 0
     reject_reasons: dict[str, int] = {}
     if not orders_df.empty:
@@ -86,7 +85,6 @@ def build_summary(
             if not rej_df.empty and reason_col:
                 reject_reasons = rej_df[reason_col].fillna("UNKNOWN").astype(str).value_counts().to_dict()
 
-    # 2. Paper Trades & Completed Trades
     paper_trades_count = 0
     completed_trades_count = 0
     total_pnl = 0.0
@@ -108,7 +106,6 @@ def build_summary(
             if not pnl_series.empty:
                 total_pnl = float(pnl_series.sum())
 
-    # Fallback agar trades_book_v2.csv khaali ho par orders_book_v2.csv mein paper/closed rows hon
     if not orders_df.empty and completed_trades_count == 0:
         status_col = _find_col(orders_df, ["status", "order_status", "state"])
         mode_col = _find_col(orders_df, ["mode", "mode_tag", "trade_type"])
@@ -146,7 +143,6 @@ def build_summary(
 
 
 if __name__ == "__main__":
-    # Optional CLI argument: python eod_summary_v2.py YYYY-MM-DD
     arg_date = sys.argv[1].strip() if len(sys.argv) > 1 else None
     msg = build_summary(target_date=arg_date)
     print(msg)
