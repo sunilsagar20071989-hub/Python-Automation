@@ -846,6 +846,7 @@ def submit_order_with_book_tracking(
 # 6. MAIN ALGO LOOP
 # =====================================================================
 def run_algo():
+    LOG_TRADE_EVEN_WITHOUT_FUNDS = False
     qty = LOT_QTY * LOTS_PER_TRADE
     start_now = datetime.now(IST)
     sent_brief_tags: set[str] = set()
