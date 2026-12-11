@@ -1021,3 +1021,10 @@
 2026-12-11 09:54:43,864 | WARNING | Abnormal VIX value ignored: 64593.1 (check INDIA_VIX_TOKEN)
 2026-12-11 09:54:43,867 | INFO | Past 03:10 PM square-off cutoff
 2026-12-11 09:55:13,867 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-11 15:25:13) | Trades: 0/4 | Day PnL: Rs 0.00
+2026-12-11 14:50:32,604 | INFO | Nifty Auto ITM Algo V2 Started | Mode: PAPER | NoFundShow: False | Start: 09:45 | SqOff: 15:10 | SL: 7.5% | Target: 21.50% | BE: +9.0% | Timeout: 45m
+2026-12-11 14:50:34,350 | INFO | SmartAPI session active.
+2026-12-11 14:50:35,726 | INFO | Nifty Previous Day Summary (2026-12-10) | Trend: DOWN (-171.7 pts | -0.66%) | Open: 25891.15 | High: 26008.25 | Low: 25704.40 | Close: 25719.45
+2026-12-11 14:50:40,679 | WARNING | 4PM summary CSV read warning: Error tokenizing data. C error: Expected 1 fields in line 11, saw 2
+
+2026-12-11 14:50:40,679 | INFO | 4:00 PM EOD Summary (2026-12-11) | Paper/Active Trades Taken: 0 | Open Rows: 0 | Completed/Closed Rows: 0 | Total Order Rows: 0 | Rejected Orders: 0 | Day PnL: Rs 0.00 | Book PnL: Rs 0.00
+2026-12-11 14:50:40,990 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-11 20:20:40) | Trades: 0/4 | Day PnL: Rs 0.00
