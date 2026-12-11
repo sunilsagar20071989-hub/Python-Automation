@@ -1,9 +1,52 @@
-- name: Execute Nifty Algo V2 Script
+name: Nifty Algo Automation V2
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 3 * * 1-5'   # 08:45 AM IST (Morning Brief + Market Session)
+    - cron: '35 10 * * 1-5'  # 04:05 PM IST (After-market EOD Summary)
+    - cron: '15 11 * * 1-5'  # 04:45 PM IST (Evening Brief + Post-market)
+
+permissions:
+  contents: write
+
+jobs:
+  run-nifty-algo-v2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 420
+
+    env:
+      ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY || secrets.SMARTAPI_API_KEY }}
+      ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE || secrets.SMARTAPI_CLIENT_CODE }}
+      ANGEL_MPIN: ${{ secrets.ANGEL_MPIN || secrets.SMARTAPI_PIN }}
+      ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET || secrets.SMARTAPI_TOTP_SECRET }}
+      SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY || secrets.ANGEL_API_KEY }}
+      SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE || secrets.ANGEL_CLIENT_CODE }}
+      SMARTAPI_PIN: ${{ secrets.SMARTAPI_PIN || secrets.ANGEL_MPIN }}
+      SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET || secrets.ANGEL_TOTP_SECRET }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install smartapi-python websocket-client pyotp pandas requests pyTelegramBotAPI pytz ta logzero yfinance
+
+      - name: Execute Nifty Algo V2 Script
         if: github.event.schedule != '35 10 * * 1-5'
         run: |
           set -o pipefail
           git rev-parse HEAD
-          ls -la nifty_algo_v2.py nifty_v2_books_and_summary.py || true
+          ls -la nifty_algo_v2.py
           file nifty_algo_v2.py || true
           head -n 12 nifty_algo_v2.py
           python3 -u nifty_algo_v2.py 2>&1 | tee algo_v2_run.log || echo "PY_EXIT=$?" >> algo_v2_run.log
@@ -11,7 +54,21 @@
       - name: Run 4 PM EOD Summary
         if: always() && (github.event.schedule == '35 10 * * 1-5' || github.event_name == 'workflow_dispatch')
         run: |
-          python3 -u nifty_v2_books_and_summary.py --summary
+          python3 -u eod_summary_v2.py
+
+      - name: Verify V2_TOP_LEVEL_HIT and V2_TG_STATUS
+        if: always() && github.event.schedule != '35 10 * * 1-5'
+        run: |
+          if [ ! -f algo_v2_run.log ]; then
+            echo "MISSING algo_v2_run.log"
+            exit 1
+          fi
+          echo "=== V2_TOP_LEVEL_HIT LINES ==="
+          grep -n "V2_TOP_LEVEL_HIT" algo_v2_run.log || echo "V2_TOP_LEVEL_HIT NOT FOUND"
+          echo "=== V2_TG_STATUS LINES ==="
+          grep -n "V2_TG_STATUS" algo_v2_run.log || echo "V2_TG_STATUS NOT FOUND"
+          echo "=== FULL algo_v2_run.log TAIL ==="
+          tail -n 40 algo_v2_run.log
 
       - name: Save V2 Order & Trade Books (If Generated)
         if: always()
