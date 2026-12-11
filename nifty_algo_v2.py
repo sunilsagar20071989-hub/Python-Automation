@@ -1048,6 +1048,20 @@ def run_algo():
                 last_hb = now
 
         except Exception as exc:
+            err_text = str(exc)
+            if any(
+                k in err_text
+                for k in (
+                    "Read timed out",
+                    "ConnectTimeoutError",
+                    "timed out",
+                    "Max retries exceeded",
+                )
+            ):
+                logger.warning(f"API timeout skipped cleanly: {err_text}")
+                time.sleep(5)
+                continue
+
             err_msg = f"Algo error: {exc}"
             logger.exception(err_msg)
             send_tg(err_msg)
