@@ -46,7 +46,7 @@ jobs:
         run: |
           set -o pipefail
           git rev-parse HEAD
-          ls -la nifty_algo_v2.py
+          ls -la nifty_algo_v2.py nifty_v2_books_and_summary.py || true
           file nifty_algo_v2.py || true
           head -n 12 nifty_algo_v2.py
           python3 -u nifty_algo_v2.py 2>&1 | tee algo_v2_run.log || echo "PY_EXIT=$?" >> algo_v2_run.log
@@ -54,7 +54,7 @@ jobs:
       - name: Run 4 PM EOD Summary
         if: always() && (github.event.schedule == '35 10 * * 1-5' || github.event_name == 'workflow_dispatch')
         run: |
-          python3 -u eod_summary_v2.py
+          python3 -u nifty_v2_books_and_summary.py --summary --force
 
       - name: Verify V2_TOP_LEVEL_HIT and V2_TG_STATUS
         if: always() && github.event.schedule != '35 10 * * 1-5'
