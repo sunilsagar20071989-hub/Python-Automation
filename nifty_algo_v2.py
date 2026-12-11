@@ -192,6 +192,8 @@ RSI_PE_MAX = 40.0
 
 VIX_MIN = 10.0
 VIX_MAX = 24.0
+PCR_CE_MIN = 0.70
+PCR_PE_MAX = 1.30
 
 # Per-Trade Risk / Reward & Breakeven (%)
 SL_PCT = 0.075                        # 7.5% Stop Loss on premium
@@ -842,7 +844,7 @@ def submit_order_with_book_tracking(
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
     return True, status_tag
-
+    
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
