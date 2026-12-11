@@ -30,7 +30,42 @@ import pytz
 from SmartApi import SmartConnect
 
 IST = pytz.timezone("Asia/Kolkata")
+import atexit
 
+try:
+    from nifty_v2_books_and_summary import (
+        init_books as _v2_init_books,
+        record_order_book as _v2_record_order_book,
+        record_trade_book as _v2_record_trade_book,
+        build_summary as _v2_build_summary,
+        send_telegram as _v2_send_telegram,
+    )
+    _V2_BOOKS_MODULE_LOADED = True
+except Exception as _v2_imp_err:
+    _V2_BOOKS_MODULE_LOADED = False
+    print(f"[V2_BOOKS_IMPORT_WARN] {_v2_imp_err}", flush=True)
+
+
+def _v2_sync_init_on_start() -> None:
+    if _V2_BOOKS_MODULE_LOADED:
+        try:
+            _v2_init_books()
+        except Exception as _e:
+            print(f"[V2_BOOKS_INIT_ERR] {_e}", flush=True)
+
+
+def _v2_run_summary_on_exit() -> None:
+    if _V2_BOOKS_MODULE_LOADED:
+        try:
+            _msg = _v2_build_summary()
+            print(_msg, flush=True)
+            _v2_send_telegram(_msg)
+        except Exception as _e:
+            print(f"[V2_SUMMARY_EXIT_ERR] {_e}", flush=True)
+
+
+_v2_sync_init_on_start()
+atexit.register(_v2_run_summary_on_exit)
 
 def _load_local_env():
     try:
