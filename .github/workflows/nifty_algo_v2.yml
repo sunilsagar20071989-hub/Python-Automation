@@ -3,8 +3,9 @@ name: Nifty Algo Automation V2
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 3 * * 1-5' # 08:45 AM IST (Morning Brief + Pre-market)
-    - cron: '15 11 * * 1-5' # 04:45 PM IST (Evening Brief + Post-market)
+    - cron: '15 3 * * 1-5'   # 08:45 AM IST (Morning Brief + Market Session)
+    - cron: '35 10 * * 1-5'  # 04:05 PM IST (4:00 PM EOD Summary)
+    - cron: '15 11 * * 1-5'  # 04:45 PM IST (Evening Brief + Post-market)
 
 permissions:
   contents: write
