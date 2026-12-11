@@ -18,6 +18,7 @@ if _TOKEN and _CHAT_ID:
 else:
     print("V2_TG_SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
 
+import atexit
 import csv
 import html
 import logging
@@ -30,6 +31,31 @@ import pytz
 from SmartApi import SmartConnect
 
 IST = pytz.timezone("Asia/Kolkata")
+
+try:
+    from nifty_v2_books_and_summary import (
+        init_books as _v2_init_books,
+        record_order_book,
+        record_trade_book,
+        build_summary as _v2_build_summary,
+        send_telegram as _v2_send_telegram,
+        is_after_eod_cutoff as _v2_is_after_eod_cutoff,
+    )
+    _v2_init_books()
+
+    def _v2_on_exit() -> None:
+        try:
+            _msg = _v2_build_summary()
+            print(_msg, flush=True)
+            if _v2_is_after_eod_cutoff():
+                _v2_send_telegram(_msg)
+        except Exception as _ex_err:
+            print(f"[V2_EXIT_SUMMARY_ERR] {_ex_err}", flush=True)
+
+    atexit.register(_v2_on_exit)
+except Exception as _v2_mod_err:
+    print(f"[V2_BOOKS_MOD_WARN] {_v2_mod_err}", flush=True)
+
 
 def _load_local_env():
     try:
