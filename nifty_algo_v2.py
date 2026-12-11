@@ -845,11 +845,65 @@ def submit_order_with_book_tracking(
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
+def _send_4pm_eod_summary(
+    now: datetime,
+    eod_summary_state: dict[str, str],
+    rejected_count: int,
+    trades_today: int,
+    day_pnl: float,
+):
+    today_str = now.strftime("%Y-%m-%d")
+    if (now.hour, now.minute) < (16, 0):
+        return
+    if eod_summary_state.get("4pm_sent") == today_str:
+        return
+
+    total_rows = 0
+    open_rows = 0
+    closed_rows = 0
+    csv_rejected_rows = 0
+    csv_pnl = day_pnl
+
+    try:
+        df = pd.read_csv(ORDERS_BOOK_FILE)
+        if not df.empty:
+            total_rows = len(df)
+            status_col = "status" if "status" in df.columns else None
+            pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
+
+            if status_col:
+                s_series = df[status_col].astype(str)
+                csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
+                open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
+                closed_rows = int(
+                    s_series.str.contains("CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF", case=False, na=False).sum()
+                )
+            if pnl_col:
+                parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
+                if not parsed_pnl.empty:
+                    csv_pnl = float(parsed_pnl.sum())
+    except Exception as exc:
+        logger.warning(f"4PM summary CSV read warning: {exc}")
+
+    final_rejected = max(rejected_count, csv_rejected_rows)
+
+    msg = (
+        f"4:00 PM EOD Summary ({today_str})\n"
+        f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
+        f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
+        f"Rejected Orders: {final_rejected}\n"
+        f"Day PnL: Rs {day_pnl:.2f} | Book PnL: Rs {csv_pnl:.2f}"
+    )
+    send_tg(msg)
+    eod_summary_state["4pm_sent"] = today_str
+
+
 def run_algo():
     LOG_TRADE_EVEN_WITHOUT_FUNDS = False
     qty = LOT_QTY * LOTS_PER_TRADE
     start_now = datetime.now(IST)
     sent_brief_tags: set[str] = set()
+    eod_summary_state: dict[str, str] = {}
 
     send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
@@ -878,6 +932,7 @@ def run_algo():
     trade: ActiveOptionTrade | None = None
     last_trade_dt: datetime | None = None
     trades_today = 0
+    rejected_count = 0
     consec_losses = 0
     consec_wins = 0
     day_pnl = 0.0
@@ -888,6 +943,7 @@ def run_algo():
     while True:
         now = datetime.now(IST)
         send_scheduled_brief_if_due(client, now, sent_brief_tags)
+        _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl)
 
         m_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
         m_close = now.replace(hour=MARKET_CLOSE_TIME[0], minute=MARKET_CLOSE_TIME[1], second=0, microsecond=0)
@@ -896,6 +952,7 @@ def run_algo():
 
         is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
         if is_closed:
+            _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl)
             if EXIT_AFTER_MARKET_CLOSE and trade is None:
                 exit_msg = (
                     f"Nifty Auto ITM Algo V2 Exited Cleanly ({now.strftime('%Y-%m-%d %H:%M:%S')}) | "
@@ -1033,8 +1090,10 @@ def run_algo():
                                     f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
                                     f"{reason} | PCR:Disabled"
                                 )
-                            elif LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
+                            else:
+                                rejected_count += 1
+                                if LOG_TRADE_EVEN_WITHOUT_FUNDS:
+                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
 
             logger.info(last_status)
 
