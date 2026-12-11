@@ -1,6 +1,34 @@
 import os
 import requests
 
+
+def _load_local_env():
+    try:
+        from dotenv import load_dotenv
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for env_file in ["secret.env", "secret.env.txt", ".env"]:
+            env_path = os.path.join(base_dir, env_file)
+            if os.path.exists(env_path):
+                load_dotenv(env_path)
+                return
+    except ImportError:
+        pass
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for fname in ["secret.env", "secret.env.txt", ".env"]:
+        fpath = os.path.join(base_dir, fname)
+        if os.path.exists(fpath):
+            with open(fpath, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip() and not line.startswith("#") and "=" in line:
+                        k, v = line.strip().split("=", 1)
+                        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+            return
+
+
+_load_local_env()
+
 _TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 _CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
@@ -19,13 +47,10 @@ else:
     print("V2_TG_SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
 
 import atexit
-import csv
 import html
 import logging
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
-import pandas as pd
 import pyotp
 import pytz
 from SmartApi import SmartConnect
@@ -57,32 +82,55 @@ except Exception as _v2_mod_err:
     print(f"[V2_BOOKS_MOD_WARN] {_v2_mod_err}", flush=True)
 
 
-def _load_local_env():
-    try:
-        from dotenv import load_dotenv
+def log_v2_order(
+    now_ist: datetime,
+    symbol: str,
+    side: str,
+    action: str,
+    price: float,
+    qty: int,
+    status: str,
+    notes: str = "",
+):
+    mode = "PAPER" if PAPER_TRADING else "LIVE"
+    full_notes = f"[{mode}] {notes}".strip() if notes else f"[{mode}]"
+    record_order_book(
+        now_ist=now_ist,
+        symbol=symbol,
+        side=side,
+        action=action,
+        price=price,
+        qty=qty,
+        status=status,
+        notes=full_notes,
+    )
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        for env_file in ["secret.env", "secret.env.txt", ".env"]:
-            env_path = os.path.join(base_dir, env_file)
-            if os.path.exists(env_path):
-                load_dotenv(env_path)
-                return
-    except ImportError:
-        pass
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    for fname in ["secret.env", "secret.env.txt", ".env"]:
-        fpath = os.path.join(base_dir, fname)
-        if os.path.exists(fpath):
-            with open(fpath, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.strip() and not line.startswith("#") and "=" in line:
-                        k, v = line.strip().split("=", 1)
-                        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-            return
+def log_v2_trade(
+    entry_time: datetime,
+    exit_time: datetime,
+    symbol: str,
+    side: str,
+    qty: int,
+    entry_price: float,
+    exit_price: float,
+    pnl: float,
+    exit_reason: str,
+):
+    mode_tag = "PAPER" if PAPER_TRADING else "LIVE"
+    record_trade_book(
+        entry_time=entry_time,
+        exit_time=exit_time,
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        pnl=pnl,
+        exit_reason=exit_reason,
+        mode_tag=mode_tag,
+    )
 
-
-_load_local_env()
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -158,7 +206,7 @@ MAX_CONSECUTIVE_WINS = 3
 
 
 # =====================================================================
-# 2. LOGGING, ORDER BOOK, TRADE BOOK & TELEGRAM
+# 2. LOGGING & TELEGRAM
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
@@ -195,78 +243,6 @@ def send_tg(msg: str):
             r.raise_for_status()
         except requests.RequestException as exc:
             logger.error(f"Telegram send error: {exc}")
-
-
-def append_csv_row(filepath: str, headers: list[str], row_dict: dict):
-    file_exists = os.path.isfile(filepath)
-    with open(filepath, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=headers)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row_dict)
-
-
-def record_order_book(
-    now_ist: datetime,
-    symbol: str,
-    side: str,
-    action: str,
-    price: float,
-    qty: int,
-    status: str,
-    notes: str,
-):
-    headers = [
-        "timestamp", "symbol", "side", "action", "price", "qty", "status", "notes"
-    ]
-    append_csv_row(
-        ORDERS_BOOK_FILE,
-        headers,
-        {
-            "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
-            "symbol": symbol,
-            "side": side,
-            "action": action,
-            "price": round(price, 2),
-            "qty": qty,
-            "status": status,
-            "notes": notes,
-        },
-    )
-
-
-def record_trade_book(
-    entry_time: datetime,
-    exit_time: datetime,
-    symbol: str,
-    side: str,
-    qty: int,
-    entry_price: float,
-    exit_price: float,
-    pnl: float,
-    exit_reason: str,
-    mode_tag: str,
-):
-    headers = [
-        "entry_time", "exit_time", "symbol", "side", "qty",
-        "entry_price", "exit_price", "pnl", "exit_reason", "mode_tag"
-    ]
-    append_csv_row(
-        TRADES_BOOK_FILE,
-        headers,
-        {
-            "entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "symbol": symbol,
-            "side": side,
-            "qty": qty,
-            "entry_price": round(entry_price, 2),
-            "exit_price": round(exit_price, 2),
-            "pnl": round(pnl, 2),
-            "exit_reason": exit_reason,
-            "mode_tag": mode_tag,
-        },
-    )
 
 
 # =====================================================================
