@@ -702,6 +702,7 @@ def evaluate_entry_conditions(
         f"15m:{macro_15m} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
     )
 
+
 # =====================================================================
 # 5. ORDER SUBMISSION, POSITION & DAILY CIRCUIT BREAKERS
 # =====================================================================
@@ -770,15 +771,15 @@ def submit_order_with_book_tracking(
 
             if is_rejected or not has_sufficient_funds:
                 status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-                record_order_book(
+                log_v2_order(
                     now_ist, symbol, side, "BUY", entry_prem, qty,
                     status=status_tag,
                     notes=f"Rejected due to funds | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | Resp:{resp} | {reason}"
                 )
                 if TRACK_REJECTED_IN_TRADES_BOOK:
-                    record_trade_book(
+                    log_v2_trade(
                         now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                        0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
+                        0.0, "REJECTED_INSUFFICIENT_FUNDS"
                     )
                 send_tg(
                     f"ORDER REJECTED (NO FUNDS) | {side} {symbol}\n"
@@ -789,7 +790,7 @@ def submit_order_with_book_tracking(
                 return False, status_tag
 
             status_tag = "EXECUTED_LIVE"
-            record_order_book(
+            log_v2_order(
                 now_ist, symbol, side, "BUY", entry_prem, qty,
                 status=status_tag,
                 notes=f"{reason} | {oi_info} | Resp:{resp}"
@@ -798,15 +799,15 @@ def submit_order_with_book_tracking(
 
         except Exception as exc:
             status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-            record_order_book(
+            log_v2_order(
                 now_ist, symbol, side, "BUY", entry_prem, qty,
                 status=status_tag,
                 notes=f"Rejected/error (check funds): {exc} | {reason}"
             )
             if TRACK_REJECTED_IN_TRADES_BOOK:
-                record_trade_book(
+                log_v2_trade(
                     now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                    0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
+                    0.0, "REJECTED_INSUFFICIENT_FUNDS"
                 )
             send_tg(
                 f"ORDER REJECTED (NO FUNDS/ERR) | {side} {symbol}\n"
@@ -815,17 +816,17 @@ def submit_order_with_book_tracking(
             )
             return False, status_tag
 
-    if not has_sufficient_funds:
+    if not has_sufficient_funds and not LOG_TRADE_EVEN_WITHOUT_FUNDS:
         status_tag = "REJECTED_INSUFFICIENT_FUNDS"
-        record_order_book(
+        log_v2_order(
             now_ist, symbol, side, "BUY", entry_prem, qty,
             status=status_tag,
             notes=f"Paper no-fund check | Req:{req_margin:.0f}, Avail:{avail_margin:.0f} | {reason}"
         )
         if TRACK_REJECTED_IN_TRADES_BOOK:
-            record_trade_book(
+            log_v2_trade(
                 now_ist, now_ist, symbol, side, qty, entry_prem, entry_prem,
-                0.0, "REJECTED_INSUFFICIENT_FUNDS", "NO_FUND_REJECTED"
+                0.0, "REJECTED_INSUFFICIENT_FUNDS"
             )
         send_tg(
             f"ORDER REJECTED (NO FUNDS - PAPER) | {side} {symbol}\n"
@@ -834,14 +835,13 @@ def submit_order_with_book_tracking(
         )
         return False, status_tag
 
-    status_tag = "PAPER_EXECUTED"
-    record_order_book(
+    status_tag = "PAPER_EXECUTED" if has_sufficient_funds else "PAPER_EXECUTED_NO_FUNDS"
+    log_v2_order(
         now_ist, symbol, side, "BUY", entry_prem, qty,
         status=status_tag,
-        notes=f"{reason} | {oi_info}"
+        notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
     return True, status_tag
-
 
 # =====================================================================
 # 6. MAIN ALGO LOOP
@@ -900,7 +900,6 @@ def _send_4pm_eod_summary(
 
 
 def run_algo():
-    LOG_TRADE_EVEN_WITHOUT_FUNDS = False
     qty = LOT_QTY * LOTS_PER_TRADE
     start_now = datetime.now(IST)
     sent_brief_tags: set[str] = set()
@@ -1026,13 +1025,13 @@ def run_algo():
                     elif trades_today >= MAX_DAILY_TRADES:
                         halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
 
-                    record_order_book(
+                    log_v2_order(
                         now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
                         status=f"RECORDED_{trade.mode_tag}", notes=exit_reason
                     )
-                    record_trade_book(
+                    log_v2_trade(
                         trade.entry_time, now, trade.symbol, trade.side, trade.qty,
-                        trade.entry_price, ltp, pnl, exit_reason, trade.mode_tag
+                        trade.entry_price, ltp, pnl, exit_reason
                     )
 
                     send_tg(
@@ -1071,6 +1070,11 @@ def run_algo():
                         spot = float(df_sig.iloc[-1]["close"])
                         contract = select_itm_060_contract(nifty_df, spot, side)
                         if not contract:
+                            rejected_count += 1
+                            log_v2_order(
+                                now, f"NIFTY_{side}", side, "BUY", 0.0, qty,
+                                status="REJECTED_NO_CONTRACT", notes=f"Spot:{spot:.1f} | {reason}"
+                            )
                             send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
                         else:
                             sym = contract["symbol"]
