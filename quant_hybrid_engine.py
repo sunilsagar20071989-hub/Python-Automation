@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime as dt
 import html
 import logging
@@ -45,12 +46,20 @@ SESSION.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 })
 
+# Technical & Scan Settings
 MAX_STOCKS = int(os.getenv("FULL_MARKET_MAX_STOCKS", "0"))
 BATCH_SIZE = max(25, int(os.getenv("SCREENER_BATCH_SIZE", "150")))
 MIN_AVG_VOLUME_20D = float(os.getenv("MIN_AVG_VOLUME_20D", "100000"))
 MIN_PRICE = float(os.getenv("MIN_STOCK_PRICE", "50.0"))
 MIN_VOL_RATIO = float(os.getenv("MIN_VOL_RATIO", "1.2"))
 MAX_REPORT_STOCKS = max(0, int(os.getenv("MAX_REPORT_STOCKS", "30")))
+
+# Fundamental Filter Settings
+MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))        # Market Cap > 10,000 Cr
+MIN_PE = float(os.getenv("MIN_PE", "20.0"))                      # Stock P/E > 20
+MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))    # ROCE > 15% OR ROE > 15%
+MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.01"))  # Debt to Equity <= 0.01
+FUNDAMENTAL_WORKERS = max(2, int(os.getenv("FUNDAMENTAL_WORKERS", "8")))
 
 NON_EQUITY_PATTERN = re.compile(
     r"(BEES|ETF|LIQUID|IETF|GOLD|SILVER|GILT|NIFTY|BANK|CONSUM|MOM50|MID150|SML250|ITETF|FINI)",
@@ -194,7 +203,7 @@ def _normalize_ohlcv(df):
     return out
 
 
-def _evaluate_stock(symbol, df):
+def _evaluate_technical(symbol, df):
     if df.empty or len(df) < 55:
         return None
 
@@ -234,7 +243,6 @@ def _evaluate_stock(symbol, df):
     ema_9_c, ema_21_c, ema_50_c = float(c["ema_9"]), float(c["ema_21"]), float(c["ema_50"])
     ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
 
-    # Tight Good Quality: healthy trend above 50EMA with controlled RSI and positive momentum
     good_quality = (
         ltp > ema_50_c
         and ema_21_c >= ema_50_c
@@ -242,7 +250,6 @@ def _evaluate_stock(symbol, df):
         and roc >= 2.0
     )
 
-    # Tight Movement: positive ROC, non-extreme RSI, and meaningful volume participation
     movement_reasons = []
     if roc > 0.0 and rsi <= 82.0:
         if ltp > prev_high and vol_ratio >= 1.5 and rsi >= 60.0:
@@ -281,6 +288,98 @@ def _evaluate_stock(symbol, df):
     }
 
 
+def _fetch_and_check_fundamentals(tech_item):
+    symbol = tech_item["Symbol"]
+    yf_symbol = f"{symbol}.NS"
+    try:
+        ticker = yf.Ticker(yf_symbol)
+        info = ticker.info or {}
+
+        # 1. Market Cap > 10,000 Cr (1 Cr = 1e7 INR)
+        mcap_raw = info.get("marketCap")
+        if mcap_raw is None:
+            return None
+        mcap_cr = float(mcap_raw) / 1e7
+        if mcap_cr <= MIN_MCAP_CR:
+            return None
+
+        # 2. Stock P/E > 20
+        pe_raw = info.get("trailingPE")
+        if pe_raw is None:
+            return None
+        pe_val = float(pe_raw)
+        if pe_val <= MIN_PE:
+            return None
+
+        # 3. Debt to Equity <= 0.01 (Yahoo returns D/E in %, e.g., 1.0 = 0.01 ratio; handle 0 or missing debt safely)
+        de_raw = info.get("debtToEquity")
+        total_debt = info.get("totalDebt")
+        if de_raw is not None:
+            de_ratio = float(de_raw) / 100.0
+        elif total_debt is not None and float(total_debt) == 0.0:
+            de_ratio = 0.0
+        else:
+            return None
+
+        if de_ratio > MAX_DEBT_TO_EQUITY:
+            return None
+
+        # 4. ROCE > 15% OR ROE > 15%
+        roe_raw = info.get("returnOnEquity")
+        roe_pct = float(roe_raw) * 100.0 if roe_raw is not None else None
+
+        roce_raw = info.get("returnOnCapitalEmployed")
+        roce_pct = float(roce_raw) * 100.0 if roce_raw is not None else None
+
+        # Fallback ROCE from latest annual financials if info lacks returnOnCapitalEmployed
+        if roce_pct is None:
+            try:
+                fin = ticker.financials
+                bs = ticker.balance_sheet
+                if fin is not None and not fin.empty and bs is not None and not bs.empty:
+                    ebit = None
+                    for key in ["EBIT", "Operating Income"]:
+                        if key in fin.index:
+                            val = fin.loc[key].dropna()
+                            if not val.empty:
+                                ebit = float(val.iloc[0])
+                                break
+                    tot_assets = None
+                    for key in ["Total Assets"]:
+                        if key in bs.index:
+                            val = bs.loc[key].dropna()
+                            if not val.empty:
+                                tot_assets = float(val.iloc[0])
+                                break
+                    curr_liab = 0.0
+                    for key in ["Current Liabilities", "Total Current Liabilities"]:
+                        if key in bs.index:
+                            val = bs.loc[key].dropna()
+                            if not val.empty:
+                                curr_liab = float(val.iloc[0])
+                                break
+                    if ebit is not None and tot_assets is not None and (tot_assets - curr_liab) > 0:
+                        roce_pct = (ebit / (tot_assets - curr_liab)) * 100.0
+            except Exception:
+                pass
+
+        pass_roce = (roce_pct is not None) and (roce_pct > MIN_ROCE_OR_ROE)
+        pass_roe = (roe_pct is not None) and (roe_pct > MIN_ROCE_OR_ROE)
+        if not (pass_roce or pass_roe):
+            return None
+
+        enriched = dict(tech_item)
+        enriched["MCap_Cr"] = round(mcap_cr, 1)
+        enriched["PE"] = round(pe_val, 1)
+        enriched["ROCE_%"] = round(roce_pct, 1) if roce_pct is not None else "N/A"
+        enriched["ROE_%"] = round(roe_pct, 1) if roe_pct is not None else "N/A"
+        enriched["D_E"] = round(de_ratio, 4)
+        return enriched
+    except Exception as exc:
+        logger.warning("Fundamental check failed for %s: %s", symbol, exc)
+        return None
+
+
 def execute_master_scan():
     symbols = fetch_clean_nse_universe()
     if not symbols:
@@ -295,7 +394,7 @@ def execute_master_scan():
         f"at <code>{html.escape(now_str)}</code>..."
     )
 
-    matches = []
+    tech_candidates = []
     total_batches = (len(symbols) + BATCH_SIZE - 1) // BATCH_SIZE
 
     for batch_idx in range(total_batches):
@@ -322,9 +421,9 @@ def execute_master_scan():
                 yf_symbol = f"{symbol}.NS"
                 raw_df = _extract_symbol_df(batch_data, yf_symbol, is_single)
                 clean_df = _normalize_ohlcv(raw_df)
-                result = _evaluate_stock(symbol, clean_df)
+                result = _evaluate_technical(symbol, clean_df)
                 if result:
-                    matches.append(result)
+                    tech_candidates.append(result)
             except Exception as exc:
                 logger.warning("Error evaluating %s: %s", symbol, exc)
                 continue
@@ -332,8 +431,23 @@ def execute_master_scan():
         if batch_idx < total_batches - 1:
             time.sleep(0.5)
 
+    logger.info("Technical candidates found: %d. Checking fundamentals...", len(tech_candidates))
+
+    matches = []
+    if tech_candidates:
+        with ThreadPoolExecutor(max_workers=FUNDAMENTAL_WORKERS) as executor:
+            futures = [executor.submit(_fetch_and_check_fundamentals, item) for item in tech_candidates]
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res:
+                    matches.append(res)
+
     if not matches:
-        send_telegram(f"ℹ️ <b>Scan Complete:</b> No matching Good Quality or Movement stocks at <code>{html.escape(now_str)}</code>.")
+        send_telegram(
+            f"ℹ️ <b>Scan Complete:</b> Checked {len(tech_candidates)} technical hits; "
+            f"0 stocks passed Fundamental Filters (MCap > {MIN_MCAP_CR:,.0f} Cr, P/E > {MIN_PE}, "
+            f"ROCE/ROE > {MIN_ROCE_OR_ROE}%, D/E <= {MAX_DEBT_TO_EQUITY}) at <code>{html.escape(now_str)}</code>."
+        )
         return
 
     def _rank(item):
@@ -349,14 +463,15 @@ def execute_master_scan():
     report_matches = matches[:MAX_REPORT_STOCKS] if MAX_REPORT_STOCKS > 0 else matches
 
     lines = [
-        f"📊 <b>QUALITY & MOVEMENT SCAN REPORT</b> (Showing {len(report_matches)} of {total_found})\n"
+        f"📊 <b>TECH + FUNDAMENTAL SCAN REPORT</b> (Showing {len(report_matches)} of {total_found})\n"
         f"<code>{html.escape(now_str)}</code>\n"
     ]
     for m in report_matches:
         lines.append(
-            f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']}\n"
+            f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']} | <b>MCap:</b> ₹{m['MCap_Cr']:,.0f} Cr\n"
             f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
             f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
+            f"<b>P/E:</b> {m['PE']} | <b>ROCE:</b> {m['ROCE_%']}% | <b>ROE:</b> {m['ROE_%']}% | <b>D/E:</b> {m['D_E']}\n"
             f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Volx:</b> {m['Vol_Ratio']}x | <b>Vol:</b> {m['Volume']:,}\n"
             f"-----------------------------------"
         )
@@ -364,7 +479,11 @@ def execute_master_scan():
 
     excel_filename = f"Quant_Screener_{now_dt.strftime('%Y%m%d_%H%M%S')}.xlsx"
     try:
-        report_df = pd.DataFrame(matches)[["Symbol", "Category", "LTP", "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"]]
+        cols = [
+            "Symbol", "Category", "LTP", "MCap_Cr", "PE", "ROCE_%", "ROE_%", "D_E",
+            "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"
+        ]
+        report_df = pd.DataFrame(matches)[cols]
         report_df.to_excel(excel_filename, index=False)
         send_telegram_document(excel_filename, caption=f"📁 <b>Excel Report ({total_found} stocks):</b> ({now_str})")
     except Exception as exc:
