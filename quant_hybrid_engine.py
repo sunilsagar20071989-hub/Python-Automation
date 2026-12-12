@@ -2,15 +2,17 @@ from datetime import datetime as dt
 import html
 import logging
 import os
+import time
+import pandas as pd
 import pytz
 import requests
 import ta
 import yfinance as yf
-import pandas as pd
 
 # Load Environment / Secrets
 try:
     from dotenv import load_dotenv
+
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     for env_file in ["secret.env", "secret.env.txt", ".env"]:
         env_path = os.path.join(BASE_DIR, env_file)
@@ -43,34 +45,59 @@ SESSION.headers.update({
 })
 
 MAX_STOCKS = int(os.getenv("FULL_MARKET_MAX_STOCKS", "0"))
+BATCH_SIZE = max(25, int(os.getenv("SCREENER_BATCH_SIZE", "150")))
+MIN_AVG_VOLUME_20D = float(os.getenv("MIN_AVG_VOLUME_20D", "25000"))
+MIN_PRICE = float(os.getenv("MIN_STOCK_PRICE", "20.0"))
 
 
 def send_telegram(message):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    chunks = [message[i : i + 3500] for i in range(0, len(message), 3500)] or [""]
+    blocks = message.split("\n-----------------------------------\n")
+    chunks = []
+    current = ""
+
+    for idx, block in enumerate(blocks):
+        piece = block if idx == len(blocks) - 1 else f"{block}\n-----------------------------------"
+        if len(piece) > 3500:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(piece), 3500):
+                chunks.append(piece[i : i + 3500])
+            continue
+
+        if len(current) + len(piece) + 1 > 3500:
+            chunks.append(current)
+            current = piece
+        else:
+            current = f"{current}\n{piece}" if current else piece
+
+    if current:
+        chunks.append(current)
+
     for chunk in chunks:
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"}
         try:
-            r = SESSION.post(url, data=payload, timeout=10)
+            r = SESSION.post(url, data=payload, timeout=15)
             r.raise_for_status()
-        except requests.RequestException:
-            pass
+        except requests.RequestException as exc:
+            logger.warning("Telegram sendMessage failed: %s", exc)
 
 
 def send_telegram_document(file_path, caption=""):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not os.path.exists(file_path):
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     try:
         with open(file_path, "rb") as doc:
             files = {"document": doc}
-            data = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"}
+            data = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000], "parse_mode": "HTML"}
             r = SESSION.post(url, data=data, files=files, timeout=30)
             r.raise_for_status()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Telegram sendDocument failed: %s", exc)
 
 
 def fetch_clean_nse_universe():
@@ -78,118 +105,260 @@ def fetch_clean_nse_universe():
     try:
         r = SESSION.get(url, timeout=30)
         r.raise_for_status()
-        df = pd.DataFrame(r.json())
-        
+        data = r.json()
+        if not isinstance(data, list) or not data:
+            logger.warning("Empty or invalid scrip master payload.")
+            return []
+
+        df = pd.DataFrame(data)
+        if not {"exch_seg", "symbol"}.issubset(df.columns):
+            logger.warning("Missing expected columns in scrip master.")
+            return []
+
         eq = df[
-            (df["exch_seg"].eq("NSE"))
+            df["exch_seg"].astype(str).eq("NSE")
             & df["symbol"].astype(str).str.endswith("-EQ")
             & ~df["symbol"].astype(str).str.contains(r"\$|TEST|NIFTY|BANKNIFTY", regex=True, case=False)
             & ~df["symbol"].astype(str).str.endswith(("-BE", "-BZ", "-SM", "-ST"))
         ].copy()
-        
+
         eq = eq.drop_duplicates(subset=["symbol"]).sort_values("symbol")
-        clean_symbols = [str(r.symbol).removesuffix("-EQ") for r in eq.itertuples()]
-        
+        clean_symbols = [str(row.symbol).removesuffix("-EQ") for row in eq.itertuples()]
+
         if MAX_STOCKS > 0:
             clean_symbols = clean_symbols[:MAX_STOCKS]
-            
+
         return clean_symbols
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to fetch NSE universe: %s", exc)
         return []
+
+
+def _extract_symbol_df(batch_data, yf_symbol, is_single_ticker):
+    if batch_data is None or batch_data.empty:
+        return pd.DataFrame()
+
+    if is_single_ticker:
+        df = batch_data.copy()
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = [col[0] if isinstance(col, tuple) else col for col in df.columns]
+        return df
+
+    if isinstance(batch_data.columns, pd.MultiIndex):
+        lvl0 = batch_data.columns.get_level_values(0)
+        lvl1 = batch_data.columns.get_level_values(1)
+        if yf_symbol in lvl0:
+            return batch_data[yf_symbol].copy()
+        if yf_symbol in lvl1:
+            return batch_data.xs(yf_symbol, level=1, axis=1).copy()
+        return pd.DataFrame()
+
+    return batch_data.copy()
+
+
+def _normalize_ohlcv(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [str(col[0]).strip().lower() for col in out.columns]
+    else:
+        out.columns = [str(col).strip().lower() for col in out.columns]
+
+    required = {"close", "high", "volume"}
+    if not required.issubset(out.columns):
+        return pd.DataFrame()
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+
+    out = out.dropna(subset=["close", "high", "volume"])
+    if "low" in out.columns:
+        out = out.dropna(subset=["low"])
+    return out
+
+
+def _evaluate_stock(symbol, df):
+    # 120d period supports 200d fallback or clean 50/21/9 EMAs; require at least 55 valid daily bars
+    if df.empty or len(df) < 55:
+        return None
+
+    avg_vol_20 = float(df["volume"].tail(20).mean())
+    if avg_vol_20 < MIN_AVG_VOLUME_20D:
+        return None
+
+    df = df.copy()
+    df["rsi"] = ta.momentum.rsi(df["close"], window=14)
+    df["roc"] = ta.momentum.roc(df["close"], window=12)
+    df["ema_9"] = ta.trend.ema_indicator(df["close"], window=9)
+    df["ema_21"] = ta.trend.ema_indicator(df["close"], window=21)
+    df["ema_50"] = ta.trend.ema_indicator(df["close"], window=50)
+    df["ema_200"] = ta.trend.ema_indicator(df["close"], window=200) if len(df) >= 200 else pd.NA
+    df["vol_sma"] = df["volume"].rolling(20).mean()
+
+    df = df.dropna(subset=["close", "high", "volume", "rsi", "roc", "ema_9", "ema_21", "ema_50", "vol_sma"])
+    if len(df) < 2:
+        return None
+
+    c = df.iloc[-1]
+    p = df.iloc[-2]
+
+    ltp = float(c["close"])
+    if ltp < MIN_PRICE:
+        return None
+
+    rsi = float(c["rsi"])
+    roc = float(c["roc"])
+    vol = int(float(c["volume"]))
+    vol_sma = max(float(c["vol_sma"]), 1.0)
+    vol_ratio = vol / vol_sma
+
+    prev_high = float(p["high"])
+    ema_9_c, ema_21_c, ema_50_c = float(c["ema_9"]), float(c["ema_21"]), float(c["ema_50"])
+    ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
+    ema_200_c = float(c["ema_200"]) if pd.notna(c["ema_200"]) else None
+
+    # Good Quality checks: trend structure, liquidity, and steady bullish momentum
+    above_200 = (ema_200_c is None) or (ltp >= ema_200_c)
+    good_quality = (
+        above_200
+        and ltp > ema_50_c
+        and ema_21_c >= ema_50_c
+        and rsi >= 58.0
+        and roc > 0.0
+        and avg_vol_20 >= MIN_AVG_VOLUME_20D
+    )
+
+    # Movement checks: breakout / EMA crossover / strong volume surge
+    movement_reasons = []
+    if ltp > prev_high and vol_ratio >= 1.3 and rsi >= 60.0:
+        movement_reasons.append("🔥 High Conviction Breakout")
+    elif ltp > prev_high and rsi >= 58.0:
+        movement_reasons.append("📈 Breakout Continuation")
+
+    if ema_9_p <= ema_21_p and ema_9_c > ema_21_c and rsi >= 55.0:
+        movement_reasons.append("⚡ 9/21 EMA Crossover")
+
+    if vol_ratio >= 1.8 and ltp > ema_21_c and roc >= 3.0:
+        movement_reasons.append("💥 Volume Surge")
+
+    if not good_quality and not movement_reasons:
+        return None
+
+    categories = []
+    if good_quality:
+        categories.append("🏆 Good Quality")
+    if movement_reasons:
+        categories.append("⚡ Movement")
+
+    detail_parts = list(movement_reasons)
+    if good_quality:
+        detail_parts.append("Trend above 50EMA" + (" & 200EMA" if ema_200_c is not None else ""))
+
+    return {
+        "Symbol": symbol,
+        "Category": " + ".join(categories),
+        "LTP": round(ltp, 2),
+        "Setups": ", ".join(detail_parts),
+        "RSI": round(rsi, 1),
+        "ROC_%": round(roc, 1),
+        "Vol_Ratio": round(vol_ratio, 2),
+        "Volume": vol,
+    }
 
 
 def execute_master_scan():
     symbols = fetch_clean_nse_universe()
     if not symbols:
+        logger.warning("No NSE symbols fetched; aborting scan.")
         return
 
     now_dt = dt.now(IST)
     now_str = now_dt.strftime("%I:%M %p | %d-%b-%Y")
-    
-    send_telegram(f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE stocks at <code>{html.escape(now_str)}</code>...")
 
-    yf_tickers = [f"{s}.NS" for s in symbols]
-    batch_data = yf.download(yf_tickers, period="60d", interval="1d", group_by="ticker", progress=False, threads=True)
+    send_telegram(
+        f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE stocks in batches of {BATCH_SIZE} "
+        f"at <code>{html.escape(now_str)}</code>..."
+    )
+
     matches = []
+    total_batches = (len(symbols) + BATCH_SIZE - 1) // BATCH_SIZE
 
-    for symbol in symbols:
+    for batch_idx in range(total_batches):
+        batch_syms = symbols[batch_idx * BATCH_SIZE : (batch_idx + 1) * BATCH_SIZE]
+        yf_tickers = [f"{s}.NS" for s in batch_syms]
+        is_single = len(yf_tickers) == 1
+
         try:
-            yf_symbol = f"{symbol}.NS"
-            
-            if isinstance(batch_data.columns, pd.MultiIndex):
-                if yf_symbol in batch_data.columns.levels[0]:
-                    df = batch_data[yf_symbol].copy()
-                else:
-                    continue
-            else:
-                df = batch_data.copy()
-
-            df = df.dropna(subset=["Close"])
-                
-            if df.empty or len(df) < 20:
-                continue
-
-            df.columns = [c.lower() for c in df.columns]
-
-            if df["volume"].tail(20).mean() < 3000:
-                continue
-
-            df["rsi"] = ta.momentum.rsi(df["close"], window=14)
-            df["roc"] = ta.momentum.roc(df["close"], window=12)
-            df["ema_9"] = ta.trend.ema_indicator(df["close"], window=9)
-            df["ema_21"] = ta.trend.ema_indicator(df["close"], window=21)
-            df["vol_sma"] = df["volume"].rolling(20).mean()
-            
-            df = df.dropna()
-            if len(df) < 2:
-                continue
-
-            c, p = df.iloc[-1], df.iloc[-2]
-            setups = []
-            vol_sma_val = float(c["vol_sma"]) if pd.notna(c["vol_sma"]) and float(c["vol_sma"]) > 0 else 1.0
-
-            if c["close"] > p["high"] and c["volume"] >= 1.2 * vol_sma_val and c["rsi"] >= 60.0:
-                setups.append("🔥 High Conviction Breakout")
-            elif c["close"] > p["high"] and c["rsi"] >= 58.0:
-                setups.append("📈 Early Momentum Buildup")
-
-            if p["ema_9"] <= p["ema_21"] and c["ema_9"] > c["ema_21"] and c["rsi"] >= 55.0:
-                setups.append("⚡ Bullish EMA Crossover")
-                
-            if not setups:
-                continue
-
-            matches.append({
-                "Symbol": symbol,
-                "LTP": round(float(c["close"]), 2),
-                "Setups": ", ".join(setups),
-                "RSI": round(float(c["rsi"]), 1),
-                "ROC_%": round(float(c["roc"]), 1),
-                "Volume": int(c["volume"]),
-            })
-        except Exception:
+            batch_data = yf.download(
+                yf_tickers,
+                period="120d",
+                interval="1d",
+                group_by="ticker",
+                progress=False,
+                threads=True,
+                auto_adjust=False,
+            )
+        except Exception as exc:
+            logger.warning("Batch %d/%d download failed: %s", batch_idx + 1, total_batches, exc)
             continue
 
-    if matches:
-        lines = [f"📊 <b>MOMENTUM SCAN REPORT</b>\n<code>{html.escape(now_str)}</code>\n"]
-        for m in matches:
-            lines.append(
-                f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']}\n"
-                f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
-                f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Vol:</b> {m['Volume']:,}\n"
-                f"-----------------------------------"
-            )
-        send_telegram("\n".join(lines))
-        
-        excel_filename = f"Quant_Screener_{now_dt.strftime('%Y%m%d_%H%M%S')}.xlsx"
-        report_df = pd.DataFrame(matches)
-        report_df = report_df[["Symbol", "LTP", "Setups", "RSI", "ROC_%", "Volume"]]
+        for symbol in batch_syms:
+            try:
+                yf_symbol = f"{symbol}.NS"
+                raw_df = _extract_symbol_df(batch_data, yf_symbol, is_single)
+                clean_df = _normalize_ohlcv(raw_df)
+                result = _evaluate_stock(symbol, clean_df)
+                if result:
+                    matches.append(result)
+            except Exception as exc:
+                logger.warning("Error evaluating %s: %s", symbol, exc)
+                continue
+
+        if batch_idx < total_batches - 1:
+            time.sleep(0.5)
+
+    if not matches:
+        send_telegram(f"ℹ️ <b>Scan Complete:</b> No matching Good Quality or Movement stocks at <code>{html.escape(now_str)}</code>.")
+        return
+
+    # Sort Good Quality + Movement first, then Movement, then Good Quality
+    def _rank(item):
+        cat = item["Category"]
+        if "Good Quality" in cat and "Movement" in cat:
+            return (0, -item["Vol_Ratio"])
+        if "Movement" in cat:
+            return (1, -item["Vol_Ratio"])
+        return (2, -item["RSI"])
+
+    matches.sort(key=_rank)
+
+    lines = [f"📊 <b>QUALITY & MOVEMENT SCAN REPORT</b> ({len(matches)} stocks)\n<code>{html.escape(now_str)}</code>\n"]
+    for m in matches:
+        lines.append(
+            f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']}\n"
+            f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
+            f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
+            f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Volx:</b> {m['Vol_Ratio']}x | <b>Vol:</b> {m['Volume']:,}\n"
+            f"-----------------------------------"
+        )
+    send_telegram("\n".join(lines))
+
+    excel_filename = f"Quant_Screener_{now_dt.strftime('%Y%m%d_%H%M%S')}.xlsx"
+    try:
+        report_df = pd.DataFrame(matches)[["Symbol", "Category", "LTP", "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"]]
         report_df.to_excel(excel_filename, index=False)
-        
         send_telegram_document(excel_filename, caption=f"📁 <b>Excel Report:</b> ({now_str})")
-        
+    except Exception as exc:
+        logger.warning("Excel report generation/upload failed: %s", exc)
+    finally:
         if os.path.exists(excel_filename):
-            os.remove(excel_filename)
+            try:
+                os.remove(excel_filename)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
