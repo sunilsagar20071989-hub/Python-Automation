@@ -8,12 +8,20 @@ on:
     - cron: '0 10 * * 1-5'  # 3:30 PM IST
   workflow_dispatch:
 
+concurrency:
+  group: hybrid-quant-screener
+  cancel-in-progress: false
+
 jobs:
   run-screener:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     env:
       FULL_MARKET_MAX_STOCKS: "0"
+      SCREENER_BATCH_SIZE: "150"
+      MIN_AVG_VOLUME_20D: "25000"
+      MIN_STOCK_PRICE: "20.0"
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
@@ -42,7 +50,6 @@ jobs:
               with open(filepath, 'wb') as f:
                   f.write(cleaned)
           "
-          sed -i 's/\xc2\xa0/ /g' quant_hybrid_engine.py || true
 
       - name: Execute Master Screener Engine
         run: python quant_hybrid_engine.py
