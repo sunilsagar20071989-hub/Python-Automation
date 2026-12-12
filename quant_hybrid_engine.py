@@ -2,6 +2,7 @@ from datetime import datetime as dt
 import html
 import logging
 import os
+import re
 import time
 import pandas as pd
 import pytz
@@ -46,8 +47,15 @@ SESSION.headers.update({
 
 MAX_STOCKS = int(os.getenv("FULL_MARKET_MAX_STOCKS", "0"))
 BATCH_SIZE = max(25, int(os.getenv("SCREENER_BATCH_SIZE", "150")))
-MIN_AVG_VOLUME_20D = float(os.getenv("MIN_AVG_VOLUME_20D", "25000"))
-MIN_PRICE = float(os.getenv("MIN_STOCK_PRICE", "20.0"))
+MIN_AVG_VOLUME_20D = float(os.getenv("MIN_AVG_VOLUME_20D", "100000"))
+MIN_PRICE = float(os.getenv("MIN_STOCK_PRICE", "50.0"))
+MIN_VOL_RATIO = float(os.getenv("MIN_VOL_RATIO", "1.2"))
+MAX_REPORT_STOCKS = max(0, int(os.getenv("MAX_REPORT_STOCKS", "30")))
+
+NON_EQUITY_PATTERN = re.compile(
+    r"(BEES|ETF|LIQUID|IETF|GOLD|SILVER|GILT|NIFTY|BANK|CONSUM|MOM50|MID150|SML250|ITETF|FINI)",
+    re.IGNORECASE,
+)
 
 
 def send_telegram(message):
@@ -123,7 +131,13 @@ def fetch_clean_nse_universe():
         ].copy()
 
         eq = eq.drop_duplicates(subset=["symbol"]).sort_values("symbol")
-        clean_symbols = [str(row.symbol).removesuffix("-EQ") for row in eq.itertuples()]
+        clean_symbols = []
+        for row in eq.itertuples():
+            sym = str(row.symbol).removesuffix("-EQ").strip()
+            name = str(getattr(row, "name", "") or "").strip()
+            if NON_EQUITY_PATTERN.search(sym) or (name and NON_EQUITY_PATTERN.search(name)):
+                continue
+            clean_symbols.append(sym)
 
         if MAX_STOCKS > 0:
             clean_symbols = clean_symbols[:MAX_STOCKS]
@@ -181,7 +195,6 @@ def _normalize_ohlcv(df):
 
 
 def _evaluate_stock(symbol, df):
-    # 120d period supports 200d fallback or clean 50/21/9 EMAs; require at least 55 valid daily bars
     if df.empty or len(df) < 55:
         return None
 
@@ -195,7 +208,6 @@ def _evaluate_stock(symbol, df):
     df["ema_9"] = ta.trend.ema_indicator(df["close"], window=9)
     df["ema_21"] = ta.trend.ema_indicator(df["close"], window=21)
     df["ema_50"] = ta.trend.ema_indicator(df["close"], window=50)
-    df["ema_200"] = ta.trend.ema_indicator(df["close"], window=200) if len(df) >= 200 else pd.NA
     df["vol_sma"] = df["volume"].rolling(20).mean()
 
     df = df.dropna(subset=["close", "high", "volume", "rsi", "roc", "ema_9", "ema_21", "ema_50", "vol_sma"])
@@ -215,34 +227,34 @@ def _evaluate_stock(symbol, df):
     vol_sma = max(float(c["vol_sma"]), 1.0)
     vol_ratio = vol / vol_sma
 
+    if vol_ratio < MIN_VOL_RATIO:
+        return None
+
     prev_high = float(p["high"])
     ema_9_c, ema_21_c, ema_50_c = float(c["ema_9"]), float(c["ema_21"]), float(c["ema_50"])
     ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
-    ema_200_c = float(c["ema_200"]) if pd.notna(c["ema_200"]) else None
 
-    # Good Quality checks: trend structure, liquidity, and steady bullish momentum
-    above_200 = (ema_200_c is None) or (ltp >= ema_200_c)
+    # Tight Good Quality: healthy trend above 50EMA with controlled RSI and positive momentum
     good_quality = (
-        above_200
-        and ltp > ema_50_c
+        ltp > ema_50_c
         and ema_21_c >= ema_50_c
-        and rsi >= 58.0
-        and roc > 0.0
-        and avg_vol_20 >= MIN_AVG_VOLUME_20D
+        and 60.0 <= rsi <= 78.0
+        and roc >= 2.0
     )
 
-    # Movement checks: breakout / EMA crossover / strong volume surge
+    # Tight Movement: positive ROC, non-extreme RSI, and meaningful volume participation
     movement_reasons = []
-    if ltp > prev_high and vol_ratio >= 1.3 and rsi >= 60.0:
-        movement_reasons.append("🔥 High Conviction Breakout")
-    elif ltp > prev_high and rsi >= 58.0:
-        movement_reasons.append("📈 Breakout Continuation")
+    if roc > 0.0 and rsi <= 82.0:
+        if ltp > prev_high and vol_ratio >= 1.5 and rsi >= 60.0:
+            movement_reasons.append("🔥 High Conviction Breakout")
+        elif ltp > prev_high and vol_ratio >= MIN_VOL_RATIO and rsi >= 58.0:
+            movement_reasons.append("📈 Breakout Continuation")
 
-    if ema_9_p <= ema_21_p and ema_9_c > ema_21_c and rsi >= 55.0:
-        movement_reasons.append("⚡ 9/21 EMA Crossover")
+        if ema_9_p <= ema_21_p and ema_9_c > ema_21_c and rsi >= 56.0:
+            movement_reasons.append("⚡ 9/21 EMA Crossover")
 
-    if vol_ratio >= 1.8 and ltp > ema_21_c and roc >= 3.0:
-        movement_reasons.append("💥 Volume Surge")
+        if vol_ratio >= 2.0 and ltp > ema_21_c and roc >= 3.0:
+            movement_reasons.append("💥 Volume Surge")
 
     if not good_quality and not movement_reasons:
         return None
@@ -255,7 +267,7 @@ def _evaluate_stock(symbol, df):
 
     detail_parts = list(movement_reasons)
     if good_quality:
-        detail_parts.append("Trend above 50EMA" + (" & 200EMA" if ema_200_c is not None else ""))
+        detail_parts.append("Trend above 50EMA")
 
     return {
         "Symbol": symbol,
@@ -279,7 +291,7 @@ def execute_master_scan():
     now_str = now_dt.strftime("%I:%M %p | %d-%b-%Y")
 
     send_telegram(
-        f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE stocks in batches of {BATCH_SIZE} "
+        f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE equity stocks in batches of {BATCH_SIZE} "
         f"at <code>{html.escape(now_str)}</code>..."
     )
 
@@ -324,7 +336,6 @@ def execute_master_scan():
         send_telegram(f"ℹ️ <b>Scan Complete:</b> No matching Good Quality or Movement stocks at <code>{html.escape(now_str)}</code>.")
         return
 
-    # Sort Good Quality + Movement first, then Movement, then Good Quality
     def _rank(item):
         cat = item["Category"]
         if "Good Quality" in cat and "Movement" in cat:
@@ -334,9 +345,14 @@ def execute_master_scan():
         return (2, -item["RSI"])
 
     matches.sort(key=_rank)
+    total_found = len(matches)
+    report_matches = matches[:MAX_REPORT_STOCKS] if MAX_REPORT_STOCKS > 0 else matches
 
-    lines = [f"📊 <b>QUALITY & MOVEMENT SCAN REPORT</b> ({len(matches)} stocks)\n<code>{html.escape(now_str)}</code>\n"]
-    for m in matches:
+    lines = [
+        f"📊 <b>QUALITY & MOVEMENT SCAN REPORT</b> (Showing {len(report_matches)} of {total_found})\n"
+        f"<code>{html.escape(now_str)}</code>\n"
+    ]
+    for m in report_matches:
         lines.append(
             f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']}\n"
             f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
@@ -350,7 +366,7 @@ def execute_master_scan():
     try:
         report_df = pd.DataFrame(matches)[["Symbol", "Category", "LTP", "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"]]
         report_df.to_excel(excel_filename, index=False)
-        send_telegram_document(excel_filename, caption=f"📁 <b>Excel Report:</b> ({now_str})")
+        send_telegram_document(excel_filename, caption=f"📁 <b>Excel Report ({total_found} stocks):</b> ({now_str})")
     except Exception as exc:
         logger.warning("Excel report generation/upload failed: %s", exc)
     finally:
