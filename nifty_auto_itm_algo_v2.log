@@ -1035,3 +1035,10 @@
 
 2026-12-11 14:55:50,763 | INFO | 4:00 PM EOD Summary (2026-12-11) | Paper/Active Trades Taken: 0 | Open Rows: 0 | Completed/Closed Rows: 0 | Total Order Rows: 0 | Rejected Orders: 0 | Day PnL: Rs 0.00 | Book PnL: Rs 0.00
 2026-12-11 14:55:51,051 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-11 20:25:50) | Trades: 0/4 | Day PnL: Rs 0.00
+2026-12-13 14:26:31,757 | INFO | Nifty Auto ITM Algo V2 Started | Mode: PAPER | NoFundShow: True | Start: 09:45 | SqOff: 15:10 | SL: 7.5% | Target: 21.50% | BE: +9.0% | Timeout: 45m
+2026-12-13 14:26:33,582 | INFO | SmartAPI session active.
+2026-12-13 14:26:35,014 | INFO | Nifty Previous Day Summary (2026-12-11) | Trend: UP (+331.5 pts | +1.30%) | Open: 25590.35 | High: 25953.90 | Low: 25549.90 | Close: 25921.80
+2026-12-13 14:26:40,119 | WARNING | 4PM summary CSV read warning: Error tokenizing data. C error: Expected 1 fields in line 11, saw 2
+
+2026-12-13 14:26:40,119 | INFO | 4:00 PM EOD Summary (2026-12-13) | Paper/Active Trades Taken: 0 | Open Rows: 0 | Completed/Closed Rows: 0 | Total Order Rows: 0 | Rejected Orders: 0 | Day PnL: Rs 0.00 | Book PnL: Rs 0.00
+2026-12-13 14:26:40,437 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-13 19:56:40) | Trades: 0/4 | Day PnL: Rs 0.00
