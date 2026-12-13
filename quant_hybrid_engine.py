@@ -54,10 +54,16 @@ MIN_PRICE = float(os.getenv("MIN_STOCK_PRICE", "50.0"))
 MIN_VOL_RATIO = float(os.getenv("MIN_VOL_RATIO", "1.2"))
 MAX_REPORT_STOCKS = max(0, int(os.getenv("MAX_REPORT_STOCKS", "30")))
 
+# Swing-Specific Technical Settings
+REQUIRE_ABOVE_200EMA = os.getenv("REQUIRE_ABOVE_200EMA", "true").strip().lower() in {"1", "true", "yes", "on"}
+MAX_DIST_FROM_52W_HIGH_PCT = float(os.getenv("MAX_DIST_FROM_52W_HIGH_PCT", "20.0"))
+MAX_STRETCH_ABOVE_EMA9_PCT = float(os.getenv("MAX_STRETCH_ABOVE_EMA9_PCT", "6.0"))
+ENFORCE_STRETCH_FILTER = os.getenv("ENFORCE_STRETCH_FILTER", "false").strip().lower() in {"1", "true", "yes", "on"}
+
 # Fundamental Filter Settings
-MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))        # Market Cap > 10,000 Cr
-MIN_PE = float(os.getenv("MIN_PE", "20.0"))                      # Stock P/E > 20
-MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))    # ROCE > 15% OR ROE > 15%
+MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))          # Market Cap > 10,000 Cr
+MIN_PE = float(os.getenv("MIN_PE", "20.0"))                        # Stock P/E > 20
+MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))      # ROCE > 15% OR ROE > 15%
 MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.01"))  # Debt to Equity <= 0.01
 FUNDAMENTAL_WORKERS = max(2, int(os.getenv("FUNDAMENTAL_WORKERS", "8")))
 
@@ -204,7 +210,8 @@ def _normalize_ohlcv(df):
 
 
 def _evaluate_technical(symbol, df):
-    if df.empty or len(df) < 55:
+    min_bars = 205 if REQUIRE_ABOVE_200EMA else 55
+    if df.empty or len(df) < min_bars:
         return None
 
     avg_vol_20 = float(df["volume"].tail(20).mean())
@@ -217,9 +224,10 @@ def _evaluate_technical(symbol, df):
     df["ema_9"] = ta.trend.ema_indicator(df["close"], window=9)
     df["ema_21"] = ta.trend.ema_indicator(df["close"], window=21)
     df["ema_50"] = ta.trend.ema_indicator(df["close"], window=50)
+    df["ema_200"] = ta.trend.ema_indicator(df["close"], window=200)
     df["vol_sma"] = df["volume"].rolling(20).mean()
 
-    df = df.dropna(subset=["close", "high", "volume", "rsi", "roc", "ema_9", "ema_21", "ema_50", "vol_sma"])
+    df = df.dropna(subset=["close", "high", "volume", "rsi", "roc", "ema_9", "ema_21", "ema_50", "ema_200", "vol_sma"])
     if len(df) < 2:
         return None
 
@@ -228,6 +236,32 @@ def _evaluate_technical(symbol, df):
 
     ltp = float(c["close"])
     if ltp < MIN_PRICE:
+        return None
+
+    ema_9_c, ema_21_c, ema_50_c, ema_200_c = (
+        float(c["ema_9"]),
+        float(c["ema_21"]),
+        float(c["ema_50"]),
+        float(c["ema_200"]),
+    )
+    ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
+
+    # Swing trend filter: above 200 EMA when enabled
+    if REQUIRE_ABOVE_200EMA and ltp <= ema_200_c:
+        return None
+
+    # 52-week (~252 trading sessions) high proximity check
+    high_window = df["high"].tail(252)
+    high_52w = float(high_window.max()) if not high_window.empty else ltp
+    dist_52w_pct = ((high_52w - ltp) / high_52w * 100.0) if high_52w > 0 else 0.0
+    if dist_52w_pct > MAX_DIST_FROM_52W_HIGH_PCT:
+        return None
+
+    stretch_ema9_pct = ((ltp - ema_9_c) / ema_9_c * 100.0) if ema_9_c > 0 else 0.0
+    prev_high = float(p["high"])
+    is_fresh_breakout = ltp > prev_high
+
+    if ENFORCE_STRETCH_FILTER and (not is_fresh_breakout) and stretch_ema9_pct > MAX_STRETCH_ABOVE_EMA9_PCT:
         return None
 
     rsi = float(c["rsi"])
@@ -239,10 +273,6 @@ def _evaluate_technical(symbol, df):
     if vol_ratio < MIN_VOL_RATIO:
         return None
 
-    prev_high = float(p["high"])
-    ema_9_c, ema_21_c, ema_50_c = float(c["ema_9"]), float(c["ema_21"]), float(c["ema_50"])
-    ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
-
     good_quality = (
         ltp > ema_50_c
         and ema_21_c >= ema_50_c
@@ -252,9 +282,9 @@ def _evaluate_technical(symbol, df):
 
     movement_reasons = []
     if roc > 0.0 and rsi <= 82.0:
-        if ltp > prev_high and vol_ratio >= 1.5 and rsi >= 60.0:
+        if is_fresh_breakout and vol_ratio >= 1.5 and rsi >= 60.0:
             movement_reasons.append("🔥 High Conviction Breakout")
-        elif ltp > prev_high and vol_ratio >= MIN_VOL_RATIO and rsi >= 58.0:
+        elif is_fresh_breakout and vol_ratio >= MIN_VOL_RATIO and rsi >= 58.0:
             movement_reasons.append("📈 Breakout Continuation")
 
         if ema_9_p <= ema_21_p and ema_9_c > ema_21_c and rsi >= 56.0:
@@ -275,17 +305,40 @@ def _evaluate_technical(symbol, df):
     detail_parts = list(movement_reasons)
     if good_quality:
         detail_parts.append("Trend above 50EMA")
+    if REQUIRE_ABOVE_200EMA:
+        detail_parts.append("Above 200EMA")
+    if dist_52w_pct <= 5.0:
+        detail_parts.append("Near 52W High")
+    elif (not is_fresh_breakout) and abs(stretch_ema9_pct) <= 2.5:
+        detail_parts.append("Near 9EMA Pullback")
 
     return {
         "Symbol": symbol,
         "Category": " + ".join(categories),
         "LTP": round(ltp, 2),
+        "Dist_52WH_%": round(dist_52w_pct, 1),
         "Setups": ", ".join(detail_parts),
         "RSI": round(rsi, 1),
         "ROC_%": round(roc, 1),
         "Vol_Ratio": round(vol_ratio, 2),
         "Volume": vol,
     }
+
+
+def _pick_statement_value(df, candidate_keys):
+    if df is None or df.empty:
+        return None
+    normalized_map = {str(idx).strip().lower().replace(" ", ""): idx for idx in df.index}
+    for key in candidate_keys:
+        clean_key = key.strip().lower().replace(" ", "")
+        if clean_key in normalized_map:
+            series = df.loc[normalized_map[clean_key]].dropna()
+            if not series.empty:
+                try:
+                    return float(series.iloc[0])
+                except (TypeError, ValueError):
+                    continue
+    return None
 
 
 def _fetch_and_check_fundamentals(tech_item):
@@ -311,11 +364,12 @@ def _fetch_and_check_fundamentals(tech_item):
         if pe_val <= MIN_PE:
             return None
 
-        # 3. Debt to Equity <= 0.01 (Yahoo returns D/E in %, e.g., 1.0 = 0.01 ratio; handle 0 or missing debt safely)
+        # 3. Debt to Equity <= 0.01 (Yahoo returns D/E in %, e.g., 1.0 = 0.01 ratio)
         de_raw = info.get("debtToEquity")
         total_debt = info.get("totalDebt")
         if de_raw is not None:
-            de_ratio = float(de_raw) / 100.0
+            de_val = float(de_raw)
+            de_ratio = 0.0 if de_val == 0.0 else (de_val / 100.0)
         elif total_debt is not None and float(total_debt) == 0.0:
             de_ratio = 0.0
         else:
@@ -331,35 +385,16 @@ def _fetch_and_check_fundamentals(tech_item):
         roce_raw = info.get("returnOnCapitalEmployed")
         roce_pct = float(roce_raw) * 100.0 if roce_raw is not None else None
 
-        # Fallback ROCE from latest annual financials if info lacks returnOnCapitalEmployed
         if roce_pct is None:
             try:
                 fin = ticker.financials
                 bs = ticker.balance_sheet
-                if fin is not None and not fin.empty and bs is not None and not bs.empty:
-                    ebit = None
-                    for key in ["EBIT", "Operating Income"]:
-                        if key in fin.index:
-                            val = fin.loc[key].dropna()
-                            if not val.empty:
-                                ebit = float(val.iloc[0])
-                                break
-                    tot_assets = None
-                    for key in ["Total Assets"]:
-                        if key in bs.index:
-                            val = bs.loc[key].dropna()
-                            if not val.empty:
-                                tot_assets = float(val.iloc[0])
-                                break
-                    curr_liab = 0.0
-                    for key in ["Current Liabilities", "Total Current Liabilities"]:
-                        if key in bs.index:
-                            val = bs.loc[key].dropna()
-                            if not val.empty:
-                                curr_liab = float(val.iloc[0])
-                                break
-                    if ebit is not None and tot_assets is not None and (tot_assets - curr_liab) > 0:
-                        roce_pct = (ebit / (tot_assets - curr_liab)) * 100.0
+                ebit = _pick_statement_value(fin, ["EBIT", "Operating Income"])
+                tot_assets = _pick_statement_value(bs, ["Total Assets"])
+                curr_liab = _pick_statement_value(bs, ["Current Liabilities", "Total Current Liabilities"])
+                curr_liab = curr_liab if curr_liab is not None else 0.0
+                if ebit is not None and tot_assets is not None and (tot_assets - curr_liab) > 0:
+                    roce_pct = (ebit / (tot_assets - curr_liab)) * 100.0
             except Exception:
                 pass
 
@@ -396,6 +431,7 @@ def execute_master_scan():
 
     tech_candidates = []
     total_batches = (len(symbols) + BATCH_SIZE - 1) // BATCH_SIZE
+    download_period = "400d" if REQUIRE_ABOVE_200EMA else "150d"
 
     for batch_idx in range(total_batches):
         batch_syms = symbols[batch_idx * BATCH_SIZE : (batch_idx + 1) * BATCH_SIZE]
@@ -405,7 +441,7 @@ def execute_master_scan():
         try:
             batch_data = yf.download(
                 yf_tickers,
-                period="120d",
+                period=download_period,
                 interval="1d",
                 group_by="ticker",
                 progress=False,
@@ -471,7 +507,7 @@ def execute_master_scan():
             f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']} | <b>MCap:</b> ₹{m['MCap_Cr']:,.0f} Cr\n"
             f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
             f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
-            f"<b>P/E:</b> {m['PE']} | <b>ROCE:</b> {m['ROCE_%']}% | <b>ROE:</b> {m['ROE_%']}% | <b>D/E:</b> {m['D_E']}\n"
+            f"<b>52W High Gap:</b> {m['Dist_52WH_%']}% | <b>P/E:</b> {m['PE']} | <b>ROCE:</b> {m['ROCE_%']}% | <b>ROE:</b> {m['ROE_%']}% | <b>D/E:</b> {m['D_E']}\n"
             f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Volx:</b> {m['Vol_Ratio']}x | <b>Vol:</b> {m['Volume']:,}\n"
             f"-----------------------------------"
         )
@@ -480,7 +516,7 @@ def execute_master_scan():
     excel_filename = f"Quant_Screener_{now_dt.strftime('%Y%m%d_%H%M%S')}.xlsx"
     try:
         cols = [
-            "Symbol", "Category", "LTP", "MCap_Cr", "PE", "ROCE_%", "ROE_%", "D_E",
+            "Symbol", "Category", "LTP", "Dist_52WH_%", "MCap_Cr", "PE", "ROCE_%", "ROE_%", "D_E",
             "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"
         ]
         report_df = pd.DataFrame(matches)[cols]
