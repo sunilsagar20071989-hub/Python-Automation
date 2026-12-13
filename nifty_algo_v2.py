@@ -1,5 +1,15 @@
+from datetime import datetime, timedelta
+import atexit
+import html
+import logging
 import os
+import time
+
+import pandas as pd
+import pyotp
+import pytz
 import requests
+from SmartApi import SmartConnect
 
 
 def _load_local_env():
@@ -46,16 +56,94 @@ if _TOKEN and _CHAT_ID:
 else:
     print("V2_TG_SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
 
-import atexit
-import html
-import logging
-from datetime import datetime
-
-import pyotp
-import pytz
-from SmartApi import SmartConnect
-
 IST = pytz.timezone("Asia/Kolkata")
+
+# =====================================================================
+# 1. CONFIGURATION & STRATEGY PARAMETERS (CHART-CALIBRATED)
+# =====================================================================
+API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
+CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
+MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
+TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET", "YOUR_TOTP_SECRET")
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+PAPER_TRADING = True                  # True = 1-week real paper trade logging, False = Live orders
+LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi paper order book / alert show kare
+TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book_v2.csv mein bhi likhega
+USE_CLOSED_SIGNAL_CANDLE = True       # True = Closed candle (-2) par signal taaki forming candle loop na bane
+USE_OI_PCR_REJECTION = True           # True = Option Chain PCR filter entry se pehle active rahe
+SCAN_INTERVAL_SEC = 30
+HEARTBEAT_MINUTES = 30
+EXIT_AFTER_MARKET_CLOSE = True        # True = Market close ke baad open trade na ho toh clean exit
+COOLDOWN_MINUTES = 12                 # Trade ke baad repeat entry rokne ka cooldown
+
+ORDERS_BOOK_FILE = "orders_book_v2.csv"
+TRADES_BOOK_FILE = "trades_book_v2.csv"
+
+# Nifty & Option Settings (Buyer Only: CE & PE)
+NIFTY_SPOT_TOKEN = "99926000"
+INDIA_VIX_TOKEN = "99926009"
+NIFTY_EXCHANGE = "NSE"
+OPTION_EXCHANGE = "NFO"
+LOT_QTY = 65
+LOTS_PER_TRADE = 1
+TARGET_DELTA = 0.60
+FALLBACK_ITM_OFFSET = 100
+
+# Timing Rules
+ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
+SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
+MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
+MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
+
+# Opening, Location & Spike Rules (10-Day Nifty Chart Tuned)
+FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open
+ALLOW_FLAT_OPEN_WITH_CONFIRM = True   # Flat open par 15m + EMA/RSI/ROC confirmation se trade allowed
+PULLBACK_EMA_TOL_PCT = 0.45           # 0.30% se 0.45% kiya taaki strong trend moves miss na hon
+MAX_CANDLE_RANGE_PCT = 0.75           # Avoid sudden wide spike candles
+SIGNAL_TIMEFRAME = "FIVE_MINUTE"      # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
+
+# Indicator & Market Filters (Chart-Matched: EMA 9/21, RSI 14, ROC 9)
+EMA_FAST = 9
+EMA_SLOW = 21
+RSI_PERIOD = 14
+ROC_PERIOD = 9
+RSI_CE_MIN = 55.0                     # 60 se 55 kiya taaki early bullish momentum capture ho
+RSI_PE_MAX = 45.0                     # 40 se 45 kiya taaki Dec 10 / Dec 03 jaise downtrend miss na hon
+ROC_CE_MIN = 0.0                      # ROC(9) > 0 for CE
+ROC_PE_MAX = 0.0                      # ROC(9) < 0 for PE
+
+VIX_MIN = 10.0
+VIX_MAX = 24.0
+PCR_CE_MIN = 0.70
+PCR_PE_MAX = 1.30
+
+# Per-Trade Risk / Reward & Breakeven (%)
+SL_PCT = 0.075                        # 7.5% Stop Loss on premium
+TARGET_PCT = 0.215                    # 21.50% Target on premium
+BREAKEVEN_TRIGGER_PCT = 0.09          # +9% gain par SL entry price (breakeven) par shift hoga
+EXIT_ON_MACRO_FLIP = True             # 15m macro trend opposite hone par exit
+
+# Daily Risk & Circuit Breakers
+MAX_DAILY_TRADES = 4
+MAX_CONSECUTIVE_LOSSES = 2
+MAX_CONSECUTIVE_WINS = 3
+
+
+# =====================================================================
+# 2. LOGGING, BOOK WRAPPERS & TELEGRAM
+# =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger("NiftyAutoITMAlgoV2")
 
 try:
     from nifty_v2_books_and_summary import (
@@ -80,6 +168,36 @@ try:
     atexit.register(_v2_on_exit)
 except Exception as _v2_mod_err:
     print(f"[V2_BOOKS_MOD_WARN] {_v2_mod_err}", flush=True)
+
+    def record_order_book(now_ist, symbol, side, action, price, qty, status, notes=""):
+        exists = os.path.exists(ORDERS_BOOK_FILE)
+        row = {
+            "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": symbol,
+            "side": side,
+            "action": action,
+            "price": price,
+            "qty": qty,
+            "status": status,
+            "notes": notes,
+        }
+        pd.DataFrame([row]).to_csv(ORDERS_BOOK_FILE, mode="a", header=not exists, index=False)
+
+    def record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag):
+        exists = os.path.exists(TRADES_BOOK_FILE)
+        row = {
+            "entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "pnl": round(pnl, 2),
+            "exit_reason": exit_reason,
+            "mode": mode_tag,
+        }
+        pd.DataFrame([row]).to_csv(TRADES_BOOK_FILE, mode="a", header=not exists, index=False)
 
 
 def log_v2_order(
@@ -138,89 +256,6 @@ SESSION.headers.update({
 })
 
 
-# =====================================================================
-# 1. CONFIGURATION & STRATEGY PARAMETERS
-# =====================================================================
-API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
-CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
-MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
-TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET", "YOUR_TOTP_SECRET")
-
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-PAPER_TRADING = True                  # True = Paper/No-fund order-book log, False = Live orders
-LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi order book / alert show kare
-TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book_v2.csv mein bhi likhega
-SCAN_INTERVAL_SEC = 30
-HEARTBEAT_MINUTES = 30
-EXIT_AFTER_MARKET_CLOSE = True        # True = Weekend ya market close ke baad open trade na ho toh clean exit
-COOLDOWN_MINUTES = 12                 # Trade exit/entry ke baad repeat entry rokne ka cooldown
-
-ORDERS_BOOK_FILE = "orders_book_v2.csv"
-TRADES_BOOK_FILE = "trades_book_v2.csv"
-
-# Nifty & Option Settings (Buyer Only: CE & PE)
-NIFTY_SPOT_TOKEN = "99926000"
-INDIA_VIX_TOKEN = "99926009"
-NIFTY_EXCHANGE = "NSE"
-OPTION_EXCHANGE = "NFO"
-LOT_QTY = 65
-LOTS_PER_TRADE = 1
-TARGET_DELTA = 0.60
-FALLBACK_ITM_OFFSET = 100
-
-# Timing Rules
-ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
-SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
-MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
-MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
-
-# Opening & Spike Rules
-FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open
-ALLOW_FLAT_OPEN_WITH_CONFIRM = True   # True => Flat open par bhi 15m + RSI confirmation se trade allowed
-PULLBACK_EMA_TOL_PCT = 0.30           # Distance tolerance near 21 EMA / prev_close
-MAX_CANDLE_RANGE_PCT = 0.75           # Avoid sudden wide spike candles
-SIGNAL_TIMEFRAME = "FIVE_MINUTE"      # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
-
-# Indicator & Market Filters
-EMA_FAST = 9
-EMA_SLOW = 21
-RSI_PERIOD = 14
-RSI_CE_MIN = 60.0
-RSI_PE_MAX = 40.0
-
-VIX_MIN = 10.0
-VIX_MAX = 24.0
-PCR_CE_MIN = 0.70
-PCR_PE_MAX = 1.30
-
-# Per-Trade Risk / Reward & Breakeven (%)
-SL_PCT = 0.075                        # 7.5% Stop Loss on premium
-TARGET_PCT = 0.215                    # 21.50% Target on premium
-BREAKEVEN_TRIGGER_PCT = 0.09          # +9% gain par SL entry price (breakeven) par shift hoga
-EXIT_ON_MACRO_FLIP = True             # 15m macro trend opposite hone par exit
-
-# Daily Risk & Circuit Breakers
-MAX_DAILY_TRADES = 4
-MAX_CONSECUTIVE_LOSSES = 2
-MAX_CONSECUTIVE_WINS = 3
-
-
-# =====================================================================
-# 2. LOGGING & TELEGRAM
-# =====================================================================
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8"),
-    ],
-)
-logger = logging.getLogger("NiftyAutoITMAlgoV2")
-
-
 def _format_tg_html(msg: str) -> str:
     lines = msg.splitlines()
     if not lines:
@@ -268,6 +303,7 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
                 raise
     return None
 
+
 def connect_smartapi() -> SmartConnect:
     try:
         client = SmartConnect(api_key=API_KEY, timeout=25)
@@ -296,7 +332,6 @@ def verify_smartapi_link(smart_obj, session_data=None):
 
     print("API_LINK_STATUS: SESSION_ACTIVE (jwtToken present)", flush=True)
 
-    # Optional: Nifty 50 spot LTP check (exchange="NSE", tradingsymbol="Nifty 50", symboltoken="99926000")
     try:
         ltp_resp = safe_api_call(smart_obj.ltpData, "NSE", "Nifty 50", "99926000")
         ltp_val = (ltp_resp or {}).get("data", {}).get("ltp")
@@ -563,7 +598,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     return None
 
 # =====================================================================
-# 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE
+# 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (CHART-MATCHED)
 # =====================================================================
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
@@ -575,6 +610,10 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
     rs = gain / loss.replace(0, pd.NA)
     out["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
+
+    # Chart-matched ROC(9) percentage change vs 9 candles ago
+    prev_roc_base = out["close"].shift(ROC_PERIOD)
+    out["roc"] = (((out["close"] - prev_roc_base) / prev_roc_base) * 100.0).fillna(0.0)
     return out
 
 
@@ -582,9 +621,9 @@ def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
     if df_15m is None or df_15m.empty or len(df_15m) < 25:
         return "NEUTRAL"
     ind_15m = add_indicators(df_15m)
-    if len(ind_15m) < 1:
-        return "NEUTRAL"
-    last_15m = ind_15m.iloc[-1]
+    # 15m macro par closed candle (-2) use karenge taaki forming candle ka flicker na aaye
+    idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(ind_15m) >= 3) else -1
+    last_15m = ind_15m.iloc[idx]
     ema9_15m = float(last_15m["ema_9"])
     ema21_15m = float(last_15m["ema_21"])
     if ema9_15m > ema21_15m:
@@ -653,11 +692,13 @@ def evaluate_entry_conditions(
         return None, "Prev close / opening data unavailable"
 
     ind_sig = add_indicators(df_sig)
-    if ind_sig is None or len(ind_sig) < 2:
+    min_rows = 3 if USE_CLOSED_SIGNAL_CANDLE else 2
+    if ind_sig is None or len(ind_sig) < min_rows:
         return None, "Insufficient indicator rows"
 
-    curr = ind_sig.iloc[-1]
-    prev = ind_sig.iloc[-2]
+    # Closed signal candle (-2 vs -3) taaki intra-candle forming noise se fake trigger na aaye
+    curr = ind_sig.iloc[-2] if USE_CLOSED_SIGNAL_CANDLE else ind_sig.iloc[-1]
+    prev = ind_sig.iloc[-3] if USE_CLOSED_SIGNAL_CANDLE else ind_sig.iloc[-2]
 
     spot = float(curr["close"])
     high_c = float(curr["high"])
@@ -667,16 +708,27 @@ def evaluate_entry_conditions(
     prev_ema9 = float(prev["ema_9"])
     prev_ema21 = float(prev["ema_21"])
     rsi_val = float(curr["rsi"])
+    roc_val = float(curr["roc"])
 
     candle_range_pct = ((high_c - low_c) / low_c) * 100.0 if low_c > 0 else 0.0
     if candle_range_pct > MAX_CANDLE_RANGE_PCT:
         return None, f"Spike avoided (candle range {candle_range_pct:.2f}% > {MAX_CANDLE_RANGE_PCT}%)"
 
+    bull_cross = (prev_ema9 <= prev_ema21) and (ema9 > ema21)
+    bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
+    bull_aligned = (ema9 > ema21) and (spot > ema9)
+    bear_aligned = (ema9 < ema21) and (spot < ema9)
+
     near_prev_close = abs((spot - prev_close) / prev_close) * 100.0 <= PULLBACK_EMA_TOL_PCT
     near_21_ema = abs((spot - ema21) / ema21) * 100.0 <= PULLBACK_EMA_TOL_PCT if ema21 > 0 else False
 
-    loc_ok = near_prev_close or near_21_ema
-    if near_prev_close and near_21_ema:
+    # Fresh 9x21 crossover par distance tolerance bypass hogi (strong breakout days ke liye)
+    is_fresh_cross = bull_cross or bear_cross
+    loc_ok = near_prev_close or near_21_ema or is_fresh_cross
+
+    if is_fresh_cross and not (near_prev_close or near_21_ema):
+        loc_desc = f"{open_type} FreshCrossBreakout"
+    elif near_prev_close and near_21_ema:
         loc_desc = f"{open_type} near PrevClose & 21EMA"
     elif near_prev_close:
         loc_desc = f"{open_type} near PrevClose"
@@ -684,24 +736,38 @@ def evaluate_entry_conditions(
         loc_desc = f"{open_type} near 21EMA"
 
     if not loc_ok:
-        return None, f"{open_type} waiting near PrevClose ({prev_close:.1f}) or 21EMA ({ema21:.1f}) | Spot:{spot:.1f}"
+        return None, (
+            f"{open_type} waiting near PrevClose ({prev_close:.1f}) or 21EMA ({ema21:.1f}) | "
+            f"Spot:{spot:.1f} | ROC:{roc_val:+.2f}"
+        )
 
-    bull_cross = (prev_ema9 <= prev_ema21) and (ema9 > ema21)
-    bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
-    bull_aligned = (ema9 > ema21) and (spot > ema9)
-    bear_aligned = (ema9 < ema21) and (spot < ema9)
+    if (
+        macro_15m == "BULLISH"
+        and (bull_cross or bull_aligned)
+        and rsi_val >= RSI_CE_MIN
+        and roc_val > ROC_CE_MIN
+    ):
+        mode_trig = "9x21 FreshCrossUp" if bull_cross else "9/21 BullPullback"
+        return "CE", (
+            f"CE Signal | {loc_desc} | 15m:BULLISH | {mode_trig} | "
+            f"RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f} | VIX:{vix:.2f}"
+        )
 
-    if macro_15m == "BULLISH" and (bull_cross or bull_aligned) and rsi_val >= RSI_CE_MIN:
-        mode_trig = "9x21 CrossUp" if bull_cross else "9/21 Trend+Pullback"
-        return "CE", f"CE Signal | {loc_desc} | 15m:BULLISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
-
-    if macro_15m == "BEARISH" and (bear_cross or bear_aligned) and rsi_val <= RSI_PE_MAX:
-        mode_trig = "9x21 CrossDn" if bear_cross else "9/21 Trend+Pullback"
-        return "PE", f"PE Signal | {loc_desc} | 15m:BEARISH | {mode_trig} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+    if (
+        macro_15m == "BEARISH"
+        and (bear_cross or bear_aligned)
+        and rsi_val <= RSI_PE_MAX
+        and roc_val < ROC_PE_MAX
+    ):
+        mode_trig = "9x21 FreshCrossDn" if bear_cross else "9/21 BearPullback"
+        return "PE", (
+            f"PE Signal | {loc_desc} | 15m:BEARISH | {mode_trig} | "
+            f"RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f} | VIX:{vix:.2f}"
+        )
 
     return None, (
         f"Scan | Open:{open_type} Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | "
-        f"15m:{macro_15m} | RSI:{rsi_val:.1f} | VIX:{vix:.2f}"
+        f"15m:{macro_15m} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f} | VIX:{vix:.2f}"
     )
 
 
@@ -843,8 +909,8 @@ def submit_order_with_book_tracking(
         status=status_tag,
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
-    return True, status_tag
-    
+    return True, status_tag    
+
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
@@ -994,7 +1060,9 @@ def run_algo():
                 outcome = "FLAT"
 
                 if ltp <= trade.sl_price:
-                    exit_reason = ("Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit") + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
+                    exit_reason = (
+                        "Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit"
+                    ) + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
                     outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
                 elif ltp >= trade.target_price:
                     exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
@@ -1069,7 +1137,23 @@ def run_algo():
                     last_status = reason
 
                     if side in ("CE", "PE"):
-                        spot = float(df_sig.iloc[-1]["close"])
+                        pcr_ok, oi_info = (
+                            check_oi_and_pcr(client, side)
+                            if USE_OI_PCR_REJECTION
+                            else (True, "PCR:Disabled")
+                        )
+                        if not pcr_ok:
+                            rejected_count += 1
+                            log_v2_order(
+                                now, f"NIFTY_{side}", side, "BUY", 0.0, qty,
+                                status="REJECTED_OI_PCR", notes=f"{reason} | {oi_info}"
+                            )
+                            last_status = f"Rejected by OI/PCR ({oi_info})"
+                            time.sleep(SCAN_INTERVAL_SEC)
+                            continue
+
+                        sig_idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(df_sig) >= 2) else -1
+                        spot = float(df_sig.iloc[sig_idx]["close"])
                         contract = select_itm_060_contract(nifty_df, spot, side)
                         if not contract:
                             rejected_count += 1
@@ -1085,7 +1169,7 @@ def run_algo():
                             entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
 
                             accepted, status_tag = submit_order_with_book_tracking(
-                                client, now, sym, tok, side, entry_prem, qty, reason, "PCR:Disabled"
+                                client, now, sym, tok, side, entry_prem, qty, reason, oi_info
                             )
                             if accepted:
                                 trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
@@ -1095,7 +1179,7 @@ def run_algo():
                                     f"ENTRY ({side}) {sym} [{status_tag}]\n"
                                     f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
                                     f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
-                                    f"{reason} | PCR:Disabled"
+                                    f"{reason} | {oi_info}"
                                 )
                             else:
                                 rejected_count += 1
