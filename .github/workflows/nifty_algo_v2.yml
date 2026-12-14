@@ -52,6 +52,7 @@ jobs:
           SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
           SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
           SMARTAPI_PASSWORD: ${{ secrets.SMARTAPI_PASSWORD }}
+          SMARTAPI_MPIN: ${{ secrets.SMARTAPI_MPIN }}
           SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
         run: |
           python nifty_algo_v2.py
