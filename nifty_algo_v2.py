@@ -3,6 +3,7 @@ import atexit
 import html
 import logging
 import os
+import re
 import time
 
 import pandas as pd
@@ -20,7 +21,7 @@ def _load_local_env():
         for env_file in ["secret.env", "secret.env.txt", ".env"]:
             env_path = os.path.join(base_dir, env_file)
             if os.path.exists(env_path):
-                load_dotenv(env_path)
+                load_dotenv(env_path, override=False)
                 return
     except ImportError:
         pass
@@ -39,8 +40,17 @@ def _load_local_env():
 
 _load_local_env()
 
-_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+def _get_env_clean(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.getenv(name)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    return default
+
+
+_TOKEN = _get_env_clean("TELEGRAM_BOT_TOKEN")
+_CHAT_ID = _get_env_clean("TELEGRAM_CHAT_ID")
 
 print(f"V2_TOP_LEVEL_HIT | token_len={len(_TOKEN)} | chat_id={_CHAT_ID}", flush=True)
 if _TOKEN and _CHAT_ID:
@@ -61,14 +71,14 @@ IST = pytz.timezone("Asia/Kolkata")
 # =====================================================================
 # 1. CONFIGURATION & STRATEGY PARAMETERS (CHART-CALIBRATED)
 # =====================================================================
-API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
-CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
-MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
-_RAW_TOTP = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET") or "YOUR_TOTP_SECRET"
+API_KEY = _get_env_clean("SMARTAPI_API_KEY", "ANGEL_API_KEY", default="YOUR_API_KEY")
+CLIENT_CODE = _get_env_clean("SMARTAPI_CLIENT_CODE", "ANGEL_CLIENT_CODE", default="YOUR_CLIENT_CODE")
+MPIN = _get_env_clean("SMARTAPI_MPIN", "SMARTAPI_PIN", "ANGEL_MPIN", "MPIN", default="YOUR_MPIN")
+_RAW_TOTP = _get_env_clean("SMARTAPI_TOTP_SECRET", "ANGEL_TOTP_SECRET", "TOTP_SECRET", default="YOUR_TOTP_SECRET")
 TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_BOT_TOKEN = _TOKEN
+TELEGRAM_CHAT_ID = _CHAT_ID
 
 PAPER_TRADING = True                  # True = 1-week real paper trade logging, False = Live orders
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi paper order book / alert show kare
@@ -306,9 +316,19 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
 
 
 def connect_smartapi() -> SmartConnect:
+    if not API_KEY or API_KEY == "YOUR_API_KEY":
+        raise RuntimeError("Missing API_KEY. Check SMARTAPI_API_KEY / ANGEL_API_KEY.")
+    if not CLIENT_CODE or CLIENT_CODE == "YOUR_CLIENT_CODE":
+        raise RuntimeError("Missing CLIENT_CODE. Check SMARTAPI_CLIENT_CODE / ANGEL_CLIENT_CODE.")
+    if not MPIN or MPIN == "YOUR_MPIN":
+        raise RuntimeError("Missing MPIN. Check SMARTAPI_MPIN / SMARTAPI_PIN / ANGEL_MPIN.")
     if not TOTP_SECRET or TOTP_SECRET == "YOUR_TOTP_SECRET":
         raise RuntimeError(
-            f"Invalid TOTP_SECRET (len={len(TOTP_SECRET)}). Check ANGEL_TOTP_SECRET / SMARTAPI_TOTP_SECRET."
+            f"Missing TOTP_SECRET (len={len(TOTP_SECRET)}). Check SMARTAPI_TOTP_SECRET / ANGEL_TOTP_SECRET."
+        )
+    if not re.fullmatch(r"[A-Z2-7]+=*", TOTP_SECRET):
+        raise RuntimeError(
+            f"Invalid Base32 TOTP_SECRET (len={len(TOTP_SECRET)}). Use only A-Z and 2-7 without 0, 1, 8, 9 or spaces."
         )
 
     try:
@@ -322,16 +342,15 @@ def connect_smartapi() -> SmartConnect:
         totp_code = pyotp.TOTP(TOTP_SECRET).now()
     except Exception as exc:
         raise RuntimeError(
-            f"TOTP generation failed (len={len(TOTP_SECRET)}): {exc}. Verify Base32 TOTP secret."
+            f"pyotp TOTP error (len={len(TOTP_SECRET)}): {exc}"
         ) from exc
 
     session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
-        raise RuntimeError(f"SmartAPI login failed: {session}")
+        raise RuntimeError(f"SmartAPI login failed (mpin_len={len(MPIN)}): {session}")
     logger.info("SmartAPI session active.")
     verify_smartapi_link(client, session)
     return client
-
 
 
 def verify_smartapi_link(smart_obj, session_data=None):
