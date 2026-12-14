@@ -275,11 +275,16 @@ def send_tg(msg: str):
     chunks = [html_msg[i : i + 3500] for i in range(0, len(html_msg), 3500)] or [""]
     for chunk in chunks:
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"}
-        try:
-            r = SESSION.post(url, data=payload, timeout=10)
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            logger.error(f"Telegram send error: {exc}")
+        for attempt in range(2):
+            try:
+                r = SESSION.post(url, data=payload, timeout=12)
+                r.raise_for_status()
+                break
+            except requests.RequestException as exc:
+                if attempt == 0:
+                    time.sleep(1.5)
+                else:
+                    logger.error(f"Telegram send error: {exc}")
 
 
 # =====================================================================
@@ -596,7 +601,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
             return row
 
     return None
-
+    
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (CHART-MATCHED)
 # =====================================================================
@@ -909,8 +914,8 @@ def submit_order_with_book_tracking(
         status=status_tag,
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
-    return True, status_tag    
-
+    return True, status_tag
+    
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
@@ -934,34 +939,45 @@ def _send_4pm_eod_summary(
     csv_pnl = day_pnl
 
     try:
-        df = pd.read_csv(ORDERS_BOOK_FILE)
-        if not df.empty:
-            total_rows = len(df)
-            status_col = "status" if "status" in df.columns else None
-            pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
+        if os.path.exists(ORDERS_BOOK_FILE):
+            df = pd.read_csv(ORDERS_BOOK_FILE)
+            if not df.empty:
+                if "timestamp" in df.columns:
+                    df_today = df[df["timestamp"].astype(str).str.startswith(today_str)]
+                    if not df_today.empty:
+                        df = df_today
+                total_rows = len(df)
+                if "status" in df.columns:
+                    s_series = df["status"].astype(str)
+                    csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
+                    open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
+                    closed_rows = int(
+                        s_series.str.contains("CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF", case=False, na=False).sum()
+                    )
 
-            if status_col:
-                s_series = df[status_col].astype(str)
-                csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
-                open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
-                closed_rows = int(
-                    s_series.str.contains("CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF", case=False, na=False).sum()
-                )
-            if pnl_col:
-                parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
+        if os.path.exists(TRADES_BOOK_FILE):
+            tdf = pd.read_csv(TRADES_BOOK_FILE)
+            if not tdf.empty and "pnl" in tdf.columns:
+                if "exit_time" in tdf.columns:
+                    tdf_today = tdf[tdf["exit_time"].astype(str).str.startswith(today_str)]
+                    if not tdf_today.empty:
+                        tdf = tdf_today
+                parsed_pnl = pd.to_numeric(tdf["pnl"], errors="coerce").dropna()
                 if not parsed_pnl.empty:
                     csv_pnl = float(parsed_pnl.sum())
     except Exception as exc:
         logger.warning(f"4PM summary CSV read warning: {exc}")
 
     final_rejected = max(rejected_count, csv_rejected_rows)
+    shown_trades = max(trades_today, closed_rows)
+    shown_pnl = day_pnl if abs(day_pnl) > 0 else csv_pnl
 
     msg = (
         f"4:00 PM EOD Summary ({today_str})\n"
-        f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
+        f"Paper/Active Trades Taken: {shown_trades} | Open Rows: {open_rows}\n"
         f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
         f"Rejected Orders: {final_rejected}\n"
-        f"Day PnL: Rs {day_pnl:.2f} | Book PnL: Rs {csv_pnl:.2f}"
+        f"Day PnL: Rs {shown_pnl:.2f} | Book PnL: Rs {csv_pnl:.2f}"
     )
     send_tg(msg)
     eod_summary_state["4pm_sent"] = today_str
@@ -1044,7 +1060,8 @@ def run_algo():
                 gain_pct = ((ltp - trade.entry_price) / trade.entry_price) if trade.entry_price > 0 else 0.0
 
                 if not trade.breakeven_moved and gain_pct >= BREAKEVEN_TRIGGER_PCT:
-                    trade.sl_price = max(trade.sl_price, round(trade.entry_price, 2))
+                    be_sl = round(trade.entry_price * 1.005, 2)
+                    trade.sl_price = max(trade.sl_price, be_sl)
                     trade.breakeven_moved = True
                     send_tg(f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} (LTP: {ltp:.2f})")
 
@@ -1081,11 +1098,12 @@ def run_algo():
                     pnl = (ltp - trade.entry_price) * trade.qty
                     day_pnl += pnl
 
-                    if outcome == "LOSS":
+                    was_be_exit = trade.breakeven_moved and ("Breakeven SL Hit" in exit_reason)
+                    if outcome == "LOSS" and not was_be_exit:
                         consec_losses += 1
                         consec_wins = 0
-                    elif outcome == "WIN":
-                        consec_wins += 1
+                    elif outcome == "WIN" or was_be_exit:
+                        consec_wins += 1 if outcome == "WIN" else 0
                         consec_losses = 0
 
                     if consec_losses >= MAX_CONSECUTIVE_LOSSES:
@@ -1115,109 +1133,4 @@ def run_algo():
                     last_trade_dt = now
 
             else:
-                cooldown_rem = (
-                    (COOLDOWN_MINUTES * 60.0 - (now - last_trade_dt).total_seconds()) / 60.0
-                    if last_trade_dt is not None
-                    else 0.0
-                )
-
-                if halted_reason:
-                    last_status = f"HALTED ({halted_reason})"
-                elif now < entry_after:
-                    last_status = f"Waiting till {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} AM"
-                elif now >= sq_off_dt:
-                    last_status = "Past 03:10 PM square-off cutoff"
-                elif cooldown_rem > 0:
-                    last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
-                elif trades_today >= MAX_DAILY_TRADES:
-                    halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
-                    last_status = halted_reason
-                else:
-                    side, reason = evaluate_entry_conditions(df_15m, df_sig, vix, now)
-                    last_status = reason
-
-                    if side in ("CE", "PE"):
-                        pcr_ok, oi_info = (
-                            check_oi_and_pcr(client, side)
-                            if USE_OI_PCR_REJECTION
-                            else (True, "PCR:Disabled")
-                        )
-                        if not pcr_ok:
-                            rejected_count += 1
-                            log_v2_order(
-                                now, f"NIFTY_{side}", side, "BUY", 0.0, qty,
-                                status="REJECTED_OI_PCR", notes=f"{reason} | {oi_info}"
-                            )
-                            last_status = f"Rejected by OI/PCR ({oi_info})"
-                            time.sleep(SCAN_INTERVAL_SEC)
-                            continue
-
-                        sig_idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(df_sig) >= 2) else -1
-                        spot = float(df_sig.iloc[sig_idx]["close"])
-                        contract = select_itm_060_contract(nifty_df, spot, side)
-                        if not contract:
-                            rejected_count += 1
-                            log_v2_order(
-                                now, f"NIFTY_{side}", side, "BUY", 0.0, qty,
-                                status="REJECTED_NO_CONTRACT", notes=f"Spot:{spot:.1f} | {reason}"
-                            )
-                            send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
-                        else:
-                            sym = contract["symbol"]
-                            tok = str(contract["token"])
-                            fallback_prem = 165.0 if side == "CE" else 160.0
-                            entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
-
-                            accepted, status_tag = submit_order_with_book_tracking(
-                                client, now, sym, tok, side, entry_prem, qty, reason, oi_info
-                            )
-                            if accepted:
-                                trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
-                                last_trade_dt = now
-                                trades_today += 1
-                                send_tg(
-                                    f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                    f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
-                                    f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
-                                    f"{reason} | {oi_info}"
-                                )
-                            else:
-                                rejected_count += 1
-                                if LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
-
-            logger.info(last_status)
-
-            if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
-                pos_str = f"{trade.symbol} @{trade.entry_price:.2f} [{trade.mode_tag}]" if trade else "FLAT"
-                send_tg(
-                    f"Heartbeat ({now.strftime('%H:%M')}) | {pos_str} | "
-                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | PnL: Rs {day_pnl:.2f}\n"
-                    f"{last_status}"
-                )
-                last_hb = now
-
-        except Exception as exc:
-            err_text = str(exc)
-            if any(
-                k in err_text
-                for k in (
-                    "Read timed out",
-                    "ConnectTimeoutError",
-                    "timed out",
-                    "Max retries exceeded",
-                )
-            ):
-                logger.warning(f"API timeout skipped cleanly: {err_text}")
-                time.sleep(5)
-                continue
-
-            err_msg = f"Algo error: {exc}"
-            logger.exception(err_msg)
-            send_tg(err_msg)
-
-        time.sleep(SCAN_INTERVAL_SEC)
-
-
-if __name__ == "__main__":
-    run_algo()
+                cooldown
