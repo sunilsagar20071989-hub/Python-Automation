@@ -564,41 +564,73 @@ def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
     return True, "PCR/OI:Fallback_OK"
 
 
+ITM_MIN_OFFSET = 100
+ITM_MAX_OFFSET = 200
+ITM_PREFERRED_OFFSET = 150
+
+
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
-    if nifty_df.empty:
+    if nifty_df is None or nifty_df.empty or spot <= 0:
         return None
 
-    atm = round(spot / 50) * 50
-    target_strike = (atm - FALLBACK_ITM_OFFSET) if side == "CE" else (atm + FALLBACK_ITM_OFFSET)
+    side = side.upper()
+    if side not in ("CE", "PE"):
+        return None
+
     suffix = "CE" if side == "CE" else "PE"
-
     nearest_exp = nifty_df["expiry_dt"].iloc[0]
-    exp_df = nifty_df[nifty_df["expiry_dt"] == nearest_exp].copy()
+    exp_df = nifty_df[
+        (nifty_df["expiry_dt"] == nearest_exp)
+        & (nifty_df["symbol"].str.endswith(suffix))
+    ].copy()
 
-    candidate_strikes = (
-        [target_strike, target_strike - 50, target_strike + 50]
-        if side == "CE"
-        else [target_strike, target_strike + 50, target_strike - 50]
-    )
+    if exp_df.empty:
+        return None
 
-    for st in candidate_strikes:
-        if side == "CE" and st >= spot:
-            continue
-        if side == "PE" and st <= spot:
-            continue
+    # Scrip master mein kabhi strike paise (*100) mein aur kabhi direct points mein hota hai
+    raw_strikes = pd.to_numeric(exp_df["strike"], errors="coerce").dropna()
+    if raw_strikes.empty:
+        return None
 
-        matched = exp_df[
-            (exp_df["strike"] == st * 100) & (exp_df["symbol"].str.endswith(suffix))
-        ]
-        if matched.empty:
-            matched = exp_df[
-                (exp_df["strike"] == st) & (exp_df["symbol"].str.endswith(suffix))
-            ]
-        if not matched.empty:
-            row = matched.iloc[0].to_dict()
-            row["chosen_strike"] = st
-            row["target_delta"] = TARGET_DELTA
-            return row
+    scale = 100.0 if raw_strikes.median() > spot * 10 else 1.0
+    exp_df["strike_pts"] = exp_df["strike"] / scale
+
+    # Exact 100 se 200 points ITM range ke strikes filter karein
+    if side == "CE":
+        # CE ke liye ITM strike spot se neeche hota hai: spot - 200 <= strike <= spot - 100
+        itm_df = exp_df[
+            (exp_df["strike_pts"] <= spot - ITM_MIN_OFFSET)
+            & (exp_df["strike_pts"] >= spot - ITM_MAX_OFFSET)
+        ].copy()
+        ideal_strike = round((spot - ITM_PREFERRED_OFFSET) / 50) * 50
+    else:
+        # PE ke liye ITM strike spot se upar hota hai: spot + 100 <= strike <= spot + 200
+        itm_df = exp_df[
+            (exp_df["strike_pts"] >= spot + ITM_MIN_OFFSET)
+            & (exp_df["strike_pts"] <= spot + ITM_MAX_OFFSET)
+        ].copy()
+        ideal_strike = round((spot + ITM_PREFERRED_OFFSET) / 50) * 50
+
+    if itm_df.empty:
+        return None
+
+    # 150 pts ITM ke sabse kareeb wala valid ITM strike chunein
+    itm_df["dist_from_ideal"] = (itm_df["strike_pts"] - ideal_strike).abs()
+    itm_df = itm_df.sort_values(["dist_from_ideal", "strike_pts"])
+
+    best_row = itm_df.iloc[0]
+    chosen_st = int(round(float(best_row["strike_pts"])))
+
+    # Final safety guard: kabhi bhi 100 pts se kam ITM na ho
+    itm_depth = (spot - chosen_st) if side == "CE" else (chosen_st - spot)
+    if not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
+        return None
+
+    row = best_row.to_dict()
+    row["chosen_strike"] = chosen_st
+    row["itm_depth_pts"] = round(itm_depth, 1)
+    row["target_delta"] = TARGET_DELTA
+    return row
 
     return None
     
