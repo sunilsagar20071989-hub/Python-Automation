@@ -35,9 +35,10 @@ jobs:
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
           else
-            pip install pandas openpyxl requests pyotp smartapi-python
+            pip install pandas openpyxl pytz requests pyotp smartapi-python
           fi
-          python -c "import pandas, openpyxl, requests"
+          pip install pytz openpyxl
+          python -c "import pandas, openpyxl, pytz, requests"
 
       - name: Initialize V2 CSV Books
         run: |
