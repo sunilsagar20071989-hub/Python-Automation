@@ -3,9 +3,11 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
+import requests
 
 IST = ZoneInfo("Asia/Kolkata")
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
+TRADES_BOOK_FILE = "trades_book_v2.csv"
 
 ORDERS_BOOK_COLUMNS = [
     "timestamp",
@@ -21,9 +23,43 @@ ORDERS_BOOK_COLUMNS = [
     "notes",
 ]
 
+TRADES_BOOK_COLUMNS = [
+    "entry_time",
+    "exit_time",
+    "date",
+    "symbol",
+    "side",
+    "qty",
+    "entry_price",
+    "exit_price",
+    "pnl",
+    "exit_reason",
+    "mode",
+]
+
+
+def is_after_eod_cutoff(now: datetime | None = None, cutoff_hm: tuple[int, int] = (15, 25)) -> bool:
+    ts = (now or datetime.now(IST)).astimezone(IST)
+    return (ts.hour, ts.minute) >= cutoff_hm
+
+
+def send_telegram(msg: str) -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id or not msg:
+        return False
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={"chat_id": chat_id, "text": msg[:3800]},
+            timeout=10,
+        )
+        return r.ok
+    except Exception:
+        return False
+
 
 def init_orders_book(file_path: str = ORDERS_BOOK_FILE) -> str:
-    """Agar orders_book_v2.csv maujood nahi hai ya khaali hai, toh headers ke saath create karega."""
     parent_dir = os.path.dirname(file_path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -33,6 +69,25 @@ def init_orders_book(file_path: str = ORDERS_BOOK_FILE) -> str:
             writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
             writer.writeheader()
     return file_path
+
+
+def init_trades_book(file_path: str = TRADES_BOOK_FILE) -> str:
+    parent_dir = os.path.dirname(file_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+        with open(file_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
+            writer.writeheader()
+    return file_path
+
+
+def init_books(
+    orders_path: str = ORDERS_BOOK_FILE,
+    trades_path: str = TRADES_BOOK_FILE,
+) -> tuple[str, str]:
+    return init_orders_book(orders_path), init_trades_book(trades_path)
 
 
 def append_order_row(
@@ -48,7 +103,6 @@ def append_order_row(
     now: datetime | None = None,
     file_path: str = ORDERS_BOOK_FILE,
 ) -> dict:
-    """orders_book_v2.csv mein ek nayi order/rejection/exit row append karega."""
     init_orders_book(file_path)
     ts = (now or datetime.now(IST)).astimezone(IST)
 
@@ -62,8 +116,8 @@ def append_order_row(
         "qty": int(qty),
         "mode": str(mode).strip().upper(),
         "status": str(status).strip().upper(),
-        "reason": str(reason).strip(),
-        "notes": str(notes).strip(),
+        "reason": str(reason).strip().replace("\n", " "),
+        "notes": str(notes).strip().replace("\n", " "),
     }
 
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
@@ -73,157 +127,224 @@ def append_order_row(
     return row
 
 
+def record_order_book(
+    now_ist: datetime,
+    symbol: str,
+    side: str,
+    action: str,
+    price: float,
+    qty: int,
+    status: str,
+    notes: str = "",
+    mode: str = "PAPER",
+    reason: str = "",
+    file_path: str = ORDERS_BOOK_FILE,
+) -> dict:
+    return append_order_row(
+        symbol=symbol,
+        side=side,
+        action=action,
+        price=price,
+        qty=qty,
+        mode=mode,
+        status=status,
+        reason=reason,
+        notes=notes,
+        now=now_ist,
+        file_path=file_path,
+    )
+
+
+def record_trade_book(
+    entry_time: datetime,
+    exit_time: datetime,
+    symbol: str,
+    side: str,
+    qty: int,
+    entry_price: float,
+    exit_price: float,
+    pnl: float,
+    exit_reason: str,
+    mode_tag: str = "PAPER",
+    file_path: str = TRADES_BOOK_FILE,
+) -> dict:
+    init_trades_book(file_path)
+    ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
+    en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
+
+    row = {
+        "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "exit_time": ex_ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": ex_ts.strftime("%Y-%m-%d"),
+        "symbol": str(symbol).strip(),
+        "side": str(side).strip().upper(),
+        "qty": int(qty),
+        "entry_price": round(float(entry_price), 2),
+        "exit_price": round(float(exit_price), 2),
+        "pnl": round(float(pnl), 2),
+        "exit_reason": str(exit_reason).strip().replace("\n", " "),
+        "mode": str(mode_tag).strip().upper(),
+    }
+
+    with open(file_path, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
+        writer.writerow(row)
+
+    return row
+
+
+def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
+    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+        return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
+
+    with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
+        first_line = f.readline().strip()
+
+    has_header = first_line.startswith("timestamp,")
+    raw_rows: list[dict] = []
+
+    with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
+        reader = csv.reader(f)
+        if has_header:
+            next(reader, None)
+        for parts in reader:
+            if not parts:
+                continue
+            ts_str = str(parts[0]).strip()
+            dt_parsed = pd.to_datetime(ts_str, errors="coerce")
+            date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
+
+            # 11-col format: timestamp,date,symbol,side,action,price,qty,mode,status,reason,notes
+            if len(parts) >= 11:
+                raw_rows.append({
+                    "timestamp": ts_str,
+                    "date": str(parts[1]).strip() or date_str,
+                    "symbol": str(parts[2]).strip(),
+                    "side": str(parts[3]).strip(),
+                    "action": str(parts[4]).strip(),
+                    "price": pd.to_numeric(parts[5], errors="coerce"),
+                    "qty": pd.to_numeric(parts[6], errors="coerce"),
+                    "mode": str(parts[7]).strip(),
+                    "status": str(parts[8]).strip(),
+                    "reason": str(parts[9]).strip(),
+                    "notes": ",".join(parts[10:]).strip(),
+                })
+            # Legacy 7-col format: timestamp,symbol,side,action,price,qty,status,<notes with possible unquoted commas>
+            elif len(parts) >= 7:
+                raw_rows.append({
+                    "timestamp": ts_str,
+                    "date": date_str,
+                    "symbol": str(parts[1]).strip(),
+                    "side": str(parts[2]).strip(),
+                    "action": str(parts[3]).strip(),
+                    "price": pd.to_numeric(parts[4], errors="coerce"),
+                    "qty": pd.to_numeric(parts[5], errors="coerce"),
+                    "mode": "PAPER",
+                    "status": str(parts[6]).strip(),
+                    "reason": "",
+                    "notes": ",".join(parts[7:]).strip(),
+                })
+
+    if not raw_rows:
+        return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
+    return pd.DataFrame(raw_rows, columns=ORDERS_BOOK_COLUMNS)
+
+
 def load_orders_book(
     target_date: str | None = None,
     file_path: str = ORDERS_BOOK_FILE,
 ) -> pd.DataFrame:
-    """orders_book_v2.csv ko safely load karega; target_date (YYYY-MM-DD) dene par us din ke rows filter karega."""
     init_orders_book(file_path)
-    try:
-        df = pd.read_csv(file_path)
-    except pd.errors.EmptyDataError:
-        return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
-
+    df = _read_orders_normalized(file_path)
     if df.empty:
         return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
-
     if target_date:
-        if "date" in df.columns:
-            df = df[df["date"].astype(str).str.strip() == target_date.strip()]
-        elif "timestamp" in df.columns:
-            parsed = pd.to_datetime(df["timestamp"], errors="coerce")
-            df = df[parsed.dt.strftime("%Y-%m-%d") == target_date.strip()]
-
+        df = df[df["date"].astype(str).str.strip() == target_date.strip()]
     return df.reset_index(drop=True)
 
 
+def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, list[str]]:
+    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (jaise 14-Dec ke 2 trades = -919.75)."""
+    if df_day is None or df_day.empty:
+        return 0.0, 0, []
+
+    open_positions: dict[tuple[str, str], list[dict]] = {}
+    total_pnl = 0.0
+    closed_trades = 0
+    details: list[str] = []
+
+    for _, r in df_day.iterrows():
+        sym = str(r.get("symbol", "")).strip()
+        side = str(r.get("side", "")).strip().upper()
+        action = str(r.get("action", "")).strip().upper()
+        status = str(r.get("status", "")).strip().upper()
+        price = float(r.get("price", 0.0) or 0.0)
+        qty = int(r.get("qty", 0) or 0)
+
+        if "REJECT" in status or price <= 0 or qty <= 0:
+            continue
+
+        key = (sym, side)
+        if action == "BUY":
+            open_positions.setdefault(key, []).append({"price": price, "qty": qty})
+        elif "EXIT" in action or "SELL" in action:
+            queue = open_positions.get(key)
+            if queue:
+                leg = queue.pop(0)
+                m_qty = min(leg["qty"], qty)
+                pnl = round((price - leg["price"]) * m_qty, 2)
+                total_pnl = round(total_pnl + pnl, 2)
+                closed_trades += 1
+                details.append(f"{sym} ({side}): {leg['price']:.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
+
+    return total_pnl, closed_trades, details
+
+
+def build_summary(
+    target_date: str | None = None,
+    orders_file: str = ORDERS_BOOK_FILE,
+    trades_file: str = TRADES_BOOK_FILE,
+) -> str:
+    day_str = target_date or datetime.now(IST).strftime("%Y-%m-%d")
+    df_day = load_orders_book(target_date=day_str, file_path=orders_file)
+
+    if df_day.empty:
+        return f"Nifty V2 Summary ({day_str}): Koi order/trade record nahi mila."
+
+    status_s = df_day["status"].astype(str).str.upper()
+    action_s = df_day["action"].astype(str).str.upper()
+
+    exec_buys = int(((action_s == "BUY") & (~status_s.str.contains("REJECT"))).sum())
+    exec_exits = int((action_s.str.contains("EXIT|SELL") & (~status_s.str.contains("REJECT"))).sum())
+    rejected_cnt = int(status_s.str.contains("REJECT").sum())
+
+    trades_pnl = 0.0
+    if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
+        try:
+            t_df = pd.read_csv(trades_file)
+            if not t_df.empty and "pnl" in t_df.columns:
+                if "exit_time" in t_df.columns:
+                    t_dt = pd.to_datetime(t_df["exit_time"], errors="coerce")
+                    t_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == day_str]
+                if not t_df.empty:
+                    trades_pnl = round(float(pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
+        except Exception:
+            trades_pnl = 0.0
+
+    orders_pnl, paired_cnt, trade_lines = compute_session_pnl_from_orders(df_day)
+    final_pnl = trades_pnl if abs(trades_pnl) > 0 or paired_cnt == 0 else orders_pnl
+    if paired_cnt > 0 and abs(orders_pnl - trades_pnl) > 0.01 and trades_pnl == 0.0:
+        final_pnl = orders_pnl
+
+    lines = [
+        f"Nifty V2 Summary ({day_str})",
+        f"Executed Buys: {exec_buys} | Exits: {exec_exits} | Paired Trades: {paired_cnt} | Rejected: {rejected_cnt}",
+        f"Realized PnL: Rs {final_pnl:+.2f}",
+    ]
+    lines.extend(trade_lines)
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
-    init_orders_book()
-    print(f"Initialized {ORDERS_BOOK_FILE} with columns: {ORDERS_BOOK_COLUMNS}")
-2026-12-11 10:24:59,NIFTY15DEC2625800PE,PE,BUY,208.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13520, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:39.2 | VIX:15.00"
-2026-12-11 10:32:56,NIFTY15DEC2625800PE,PE,BUY,208.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13556, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:39.7 | VIX:15.00"
-2026-12-11 10:33:34,NIFTY15DEC2625750PE,PE,BUY,180.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:11713, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.5 | VIX:15.00"
-2026-12-11 10:35:25,NIFTY15DEC2625750PE,PE,BUY,184.15,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:11970, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:35.9 | VIX:15.00"
-2026-12-11 10:36:06,NIFTY15DEC2625750PE,PE,BUY,186.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12103, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.1 | VIX:15.00"
-2026-12-11 10:37:40,NIFTY15DEC2625750PE,PE,BUY,183.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:11957, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.1 | VIX:15.00"
-2026-12-11 10:38:21,NIFTY15DEC2625750PE,PE,BUY,189.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12311, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:34.9 | VIX:15.00"
-2026-12-11 10:38:55,NIFTY15DEC2625750PE,PE,BUY,182.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:11882, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:36.6 | VIX:15.00"
-2026-12-11 10:39:38,NIFTY15DEC2625750PE,PE,BUY,185.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12051, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:36.5 | VIX:15.00"
-2026-12-11 10:40:21,NIFTY15DEC2625750PE,PE,BUY,184.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12006, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:36.2 | VIX:15.00"
-2026-12-11 10:40:55,NIFTY15DEC2625750PE,PE,BUY,187.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12171, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:35.9 | VIX:15.00"
-2026-12-11 10:42:31,NIFTY15DEC2625750PE,PE,BUY,187.35,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12178, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.5 | VIX:15.00"
-2026-12-11 10:43:08,NIFTY15DEC2625750PE,PE,BUY,188.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12236, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:35.3 | VIX:15.00"
-2026-12-11 10:43:54,NIFTY15DEC2625750PE,PE,BUY,192.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12500, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:34.9 | VIX:15.00"
-2026-12-11 10:44:28,NIFTY15DEC2625750PE,PE,BUY,193.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12581, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:34.4 | VIX:15.00"
-2026-12-11 10:47:45,NIFTY15DEC2625750PE,PE,BUY,203.15,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13205, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:32.0 | VIX:15.00"
-2026-12-11 10:48:19,NIFTY15DEC2625750PE,PE,BUY,200.5,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13032, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:32.5 | VIX:15.00"
-2026-12-11 10:48:59,NIFTY15DEC2625750PE,PE,BUY,201.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13068, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:32.4 | VIX:15.00"
-2026-12-11 10:49:34,NIFTY15DEC2625750PE,PE,BUY,202.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13176, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:32.4 | VIX:15.00"
-2026-12-11 10:51:03,NIFTY15DEC2625750PE,PE,BUY,203.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13195, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:33.3 | VIX:15.00"
-2026-12-11 10:51:45,NIFTY15DEC2625750PE,PE,BUY,195.45,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12704, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.9 | VIX:15.00"
-2026-12-11 10:52:28,NIFTY15DEC2625750PE,PE,BUY,199.6,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12974, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:33.4 | VIX:15.00"
-2026-12-11 10:54:40,NIFTY15DEC2625750PE,PE,BUY,198.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12928, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:33.3 | VIX:15.00"
-2026-12-11 10:56:11,NIFTY15DEC2625750PE,PE,BUY,197.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12850, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:34.6 | VIX:15.00"
-2026-12-11 11:13:02,NIFTY15DEC2625750PE,PE,BUY,187.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12162, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:39.4 | VIX:15.00"
-2026-12-11 11:13:36,NIFTY15DEC2625750PE,PE,BUY,190.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12363, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:38.8 | VIX:15.00"
-2026-12-11 11:14:58,NIFTY15DEC2625750PE,PE,BUY,193.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12558, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.8 | VIX:15.00"
-2026-12-11 11:16:26,NIFTY15DEC2625750PE,PE,BUY,192.85,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12535, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.3 | VIX:15.00"
-2026-12-11 11:17:00,NIFTY15DEC2625750PE,PE,BUY,190.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12396, Avail:0 | PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:37.7 | VIX:15.00"
-2026-12-11 11:17:44,NIFTY15DEC2625750PE,PE,BUY,186.75,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12139, Avail:0 | PE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BEARISH | 9/21 Trend+Pullback | RSI:38.9 | VIX:15.00"
-2026-12-11 13:12:57,NIFTY15DEC2625750CE,CE,BUY,239.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15548, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:70.4 | VIX:15.00"
-2026-12-11 13:13:32,NIFTY15DEC2625750CE,CE,BUY,241.5,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15698, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:71.8 | VIX:15.00"
-2026-12-11 13:14:06,NIFTY15DEC2625750CE,CE,BUY,243.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15831, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.1 | VIX:15.00"
-2026-12-11 13:16:32,NIFTY15DEC2625750CE,CE,BUY,243.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15802, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 13:19:00,NIFTY15DEC2625750CE,CE,BUY,242.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15730, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 13:19:43,NIFTY15DEC2625750CE,CE,BUY,241.35,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15688, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.0 | VIX:15.00"
-2026-12-11 13:20:25,NIFTY15DEC2625750CE,CE,BUY,244.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15922, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:73.9 | VIX:15.00"
-2026-12-11 13:21:03,NIFTY15DEC2625800CE,CE,BUY,213.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13845, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.3 | VIX:15.00"
-2026-12-11 13:21:37,NIFTY15DEC2625800CE,CE,BUY,211.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13751, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.6 | VIX:15.00"
-2026-12-11 13:23:06,NIFTY15DEC2625800CE,CE,BUY,211.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13731, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.9 | VIX:15.00"
-2026-12-11 13:23:40,NIFTY15DEC2625800CE,CE,BUY,210.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13656, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.7 | VIX:15.00"
-2026-12-11 13:24:14,NIFTY15DEC2625800CE,CE,BUY,211.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13715, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.8 | VIX:15.00"
-2026-12-11 13:24:51,NIFTY15DEC2625800CE,CE,BUY,211.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13718, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.8 | VIX:15.00"
-2026-12-11 13:25:25,NIFTY15DEC2625800CE,CE,BUY,212.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13826, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 13:25:59,NIFTY15DEC2625800CE,CE,BUY,211.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13751, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 13:26:47,NIFTY15DEC2625800CE,CE,BUY,211.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13777, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.6 | VIX:15.00"
-2026-12-11 13:28:12,NIFTY15DEC2625800CE,CE,BUY,209.6,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13624, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.9 | VIX:15.00"
-2026-12-11 13:29:38,NIFTY15DEC2625800CE,CE,BUY,213.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13890, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.7 | VIX:15.00"
-2026-12-11 13:30:15,NIFTY15DEC2625800CE,CE,BUY,217.15,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14115, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.0 | VIX:15.00"
-2026-12-11 13:30:53,NIFTY15DEC2625800CE,CE,BUY,217.15,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14115, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.1 | VIX:15.00"
-2026-12-11 13:32:17,NIFTY15DEC2625800CE,CE,BUY,212.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13826, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.6 | VIX:15.00"
-2026-12-11 13:32:55,NIFTY15DEC2625800CE,CE,BUY,208.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13536, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.2 | VIX:15.00"
-2026-12-11 13:33:38,NIFTY15DEC2625800CE,CE,BUY,208.75,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13569, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.9 | VIX:15.00"
-2026-12-11 13:34:12,NIFTY15DEC2625800CE,CE,BUY,204.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13318, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.5 | VIX:15.00"
-2026-12-11 13:34:49,NIFTY15DEC2625800CE,CE,BUY,210.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13670, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.0 | VIX:15.00"
-2026-12-11 13:36:24,NIFTY15DEC2625800CE,CE,BUY,208.85,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13575, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.8 | VIX:15.00"
-2026-12-11 13:37:58,NIFTY15DEC2625800CE,CE,BUY,209.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13611, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.7 | VIX:15.00"
-2026-12-11 13:38:41,NIFTY15DEC2625800CE,CE,BUY,212.75,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13829, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.2 | VIX:15.00"
-2026-12-11 13:41:04,NIFTY15DEC2625800CE,CE,BUY,213.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13852, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.8 | VIX:15.00"
-2026-12-11 13:41:38,NIFTY15DEC2625800CE,CE,BUY,222.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14450, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.9 | VIX:15.00"
-2026-12-11 13:43:10,NIFTY15DEC2625800CE,CE,BUY,214.45,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13939, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.3 | VIX:15.00"
-2026-12-11 13:43:53,NIFTY15DEC2625800CE,CE,BUY,214.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13968, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.2 | VIX:15.00"
-2026-12-11 13:45:24,NIFTY15DEC2625800CE,CE,BUY,215.6,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14014, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.6 | VIX:15.00"
-2026-12-11 13:46:01,NIFTY15DEC2625800CE,CE,BUY,211.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13751, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 13:46:39,NIFTY15DEC2625800CE,CE,BUY,203.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13257, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:71.5 | VIX:15.00"
-2026-12-11 13:48:10,NIFTY15DEC2625800CE,CE,BUY,205.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13387, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:73.5 | VIX:15.00"
-2026-12-11 13:48:53,NIFTY15DEC2625800CE,CE,BUY,202.5,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13162, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:71.7 | VIX:15.00"
-2026-12-11 13:49:30,NIFTY15DEC2625750CE,CE,BUY,231.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15018, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:68.8 | VIX:15.00"
-2026-12-11 13:57:32,NIFTY15DEC2625800CE,CE,BUY,202.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13182, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:68.9 | VIX:15.00"
-2026-12-11 13:58:06,NIFTY15DEC2625800CE,CE,BUY,205.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13351, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:70.0 | VIX:15.00"
-2026-12-11 13:58:44,NIFTY15DEC2625800CE,CE,BUY,213.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13848, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:71.8 | VIX:15.00"
-2026-12-11 14:01:06,NIFTY15DEC2625800CE,CE,BUY,220.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14326, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.5 | VIX:15.00"
-2026-12-11 14:02:37,NIFTY15DEC2625800CE,CE,BUY,220.45,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14329, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.8 | VIX:15.00"
-2026-12-11 14:03:20,NIFTY15DEC2625800CE,CE,BUY,235.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15320, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.8 | VIX:15.00"
-2026-12-11 14:04:06,NIFTY15DEC2625800CE,CE,BUY,234.45,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15239, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.4 | VIX:15.00"
-2026-12-11 14:04:43,NIFTY15DEC2625800CE,CE,BUY,241.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15717, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.7 | VIX:15.00"
-2026-12-11 14:08:25,NIFTY15DEC2625850CE,CE,BUY,218.35,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14193, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:78.0 | VIX:15.00"
-2026-12-11 14:10:05,NIFTY15DEC2625850CE,CE,BUY,211.95,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13777, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.2 | VIX:15.00"
-2026-12-11 14:11:31,NIFTY15DEC2625850CE,CE,BUY,213.65,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13887, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.4 | VIX:15.00"
-2026-12-11 14:12:05,NIFTY15DEC2625850CE,CE,BUY,215.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14011, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:78.1 | VIX:15.00"
-2026-12-11 14:12:43,NIFTY15DEC2625850CE,CE,BUY,216.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14053, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:78.0 | VIX:15.00"
-2026-12-11 14:13:17,NIFTY15DEC2625850CE,CE,BUY,219.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14294, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:78.8 | VIX:15.00"
-2026-12-11 14:14:46,NIFTY15DEC2625850CE,CE,BUY,212.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13783, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:78.4 | VIX:15.00"
-2026-12-11 14:17:04,NIFTY15DEC2625850CE,CE,BUY,210.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13653, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.5 | VIX:15.00"
-2026-12-11 14:17:45,NIFTY15DEC2625850CE,CE,BUY,202.35,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13153, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:74.9 | VIX:15.00"
-2026-12-11 14:18:22,NIFTY15DEC2625850CE,CE,BUY,209.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13621, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.5 | VIX:15.00"
-2026-12-11 14:19:00,NIFTY15DEC2625850CE,CE,BUY,208.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13523, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.6 | VIX:15.00"
-2026-12-11 14:19:34,NIFTY15DEC2625850CE,CE,BUY,209.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13604, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.8 | VIX:15.00"
-2026-12-11 14:20:08,NIFTY15DEC2625850CE,CE,BUY,207.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13471, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:77.6 | VIX:15.00"
-2026-12-11 14:20:51,NIFTY15DEC2625850CE,CE,BUY,206.6,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13429, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.1 | VIX:15.00"
-2026-12-11 14:21:43,NIFTY15DEC2625850CE,CE,BUY,206.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13390, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:75.5 | VIX:15.00"
-2026-12-11 14:23:12,NIFTY15DEC2625850CE,CE,BUY,205.45,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13354, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:76.4 | VIX:15.00"
-2026-12-11 14:23:58,NIFTY15DEC2625850CE,CE,BUY,202.6,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13169, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:73.5 | VIX:15.00"
-2026-12-11 14:24:36,NIFTY15DEC2625800CE,CE,BUY,235.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15288, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.6 | VIX:15.00"
-2026-12-11 14:25:16,NIFTY15DEC2625850CE,CE,BUY,200.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13058, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.7 | VIX:15.00"
-2026-12-11 14:26:39,NIFTY15DEC2625850CE,CE,BUY,197.85,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12860, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.6 | VIX:15.00"
-2026-12-11 14:27:16,NIFTY15DEC2625850CE,CE,BUY,201.7,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13110, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:73.5 | VIX:15.00"
-2026-12-11 14:27:50,NIFTY15DEC2625850CE,CE,BUY,199.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12942, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:73.5 | VIX:15.00"
-2026-12-11 14:28:24,NIFTY15DEC2625850CE,CE,BUY,196.05,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:12743, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:72.9 | VIX:15.00"
-2026-12-11 14:29:02,NIFTY15DEC2625800CE,CE,BUY,224.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14580, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:70.8 | VIX:15.00"
-2026-12-11 14:30:20,NIFTY15DEC2625800CE,CE,BUY,219.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14235, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:66.7 | VIX:15.00"
-2026-12-11 14:42:18,NIFTY15DEC2625800CE,CE,BUY,221.75,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14414, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:62.9 | VIX:15.00"
-2026-12-11 14:42:55,NIFTY15DEC2625800CE,CE,BUY,218.65,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14212, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:62.6 | VIX:15.00"
-2026-12-11 14:43:29,NIFTY15DEC2625800CE,CE,BUY,216.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14040, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:62.2 | VIX:15.00"
-2026-12-11 14:45:44,NIFTY15DEC2625800CE,CE,BUY,224.5,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14592, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:62.9 | VIX:15.00"
-2026-12-11 14:47:07,NIFTY15DEC2625800CE,CE,BUY,233.2,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15158, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:64.1 | VIX:15.00"
-2026-12-11 14:47:41,NIFTY15DEC2625800CE,CE,BUY,235.25,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15291, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:64.8 | VIX:15.00"
-2026-12-11 14:49:10,NIFTY15DEC2625850CE,CE,BUY,209.65,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13627, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:66.8 | VIX:15.00"
-2026-12-11 14:49:45,NIFTY15DEC2625850CE,CE,BUY,212.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13816, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:67.5 | VIX:15.00"
-2026-12-11 14:51:14,NIFTY15DEC2625850CE,CE,BUY,206.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13442, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:66.5 | VIX:15.00"
-2026-12-11 14:51:51,NIFTY15DEC2625850CE,CE,BUY,211.1,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13722, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:67.1 | VIX:15.00"
-2026-12-11 14:52:29,NIFTY15DEC2625850CE,CE,BUY,210.55,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13686, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:66.8 | VIX:15.00"
-2026-12-11 14:53:06,NIFTY15DEC2625850CE,CE,BUY,208.75,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13569, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:66.3 | VIX:15.00"
-2026-12-11 14:54:38,NIFTY15DEC2625850CE,CE,BUY,206.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13442, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:65.3 | VIX:15.00"
-2026-12-11 14:55:15,NIFTY15DEC2625850CE,CE,BUY,202.4,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13156, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:63.2 | VIX:15.00"
-2026-12-11 14:55:55,NIFTY15DEC2625800CE,CE,BUY,232.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:15132, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:62.4 | VIX:15.00"
-2026-12-11 14:57:27,NIFTY15DEC2625850CE,CE,BUY,202.8,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13182, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:63.2 | VIX:15.00"
-2026-12-11 14:58:04,NIFTY15DEC2625850CE,CE,BUY,203.0,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:13195, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:63.7 | VIX:15.00"
-2026-12-11 14:58:38,NIFTY15DEC2625800CE,CE,BUY,226.85,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14745, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:61.8 | VIX:15.00"
-2026-12-11 14:59:22,NIFTY15DEC2625800CE,CE,BUY,227.3,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14774, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:61.7 | VIX:15.00"
-2026-12-11 14:59:56,NIFTY15DEC2625800CE,CE,BUY,225.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14684, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:60.6 | VIX:15.00"
-2026-12-11 15:00:36,NIFTY15DEC2625800CE,CE,BUY,228.9,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14878, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:61.1 | VIX:15.00"
-2026-12-11 15:01:14,NIFTY15DEC2625800CE,CE,BUY,223.35,65,REJECTED_INSUFFICIENT_FUNDS,"Paper no-fund check | Req:14518, Avail:0 | CE Signal | GAP_DOWN near 21EMA | 15m:BULLISH | 9/21 Trend+Pullback | RSI:60.4 | VIX:15.00"
-2026-12-14 10:22:52,NIFTY15DEC2625850CE,CE,BUY,134.95,65,PAPER_EXECUTED_NO_FUNDS,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:58.4 | ROC:+0.04 | VIX:15.00 | PCR/OI:Fallback_OK | Req:8772, Avail:0"
-2026-12-14 10:40:38,NIFTY15DEC2625850CE,CE,SELL_EXIT,133.15,65,RECORDED_PAPER_EXECUTED_NO_FUNDS,[PAPER] Breakeven SL Hit (133.15 <= 134.95)
-2026-12-14 12:15:49,NIFTY15DEC2625900PE,PE,BUY,156.35,65,PAPER_EXECUTED_NO_FUNDS,"[PAPER] PE Signal | GAP_UP near PrevClose & 21EMA | 15m:BEARISH | 9/21 BearPullback | RSI:30.6 | ROC:-0.33 | VIX:15.00 | PCR/OI:Fallback_OK | Req:10163, Avail:0"
-2026-12-14 12:25:17,NIFTY15DEC2625900PE,PE,SELL_EXIT,144.0,65,RECORDED_PAPER_EXECUTED_NO_FUNDS,[PAPER] SL Hit (144.00 <= 144.62)
+    init_books()
+    print(build_summary())
