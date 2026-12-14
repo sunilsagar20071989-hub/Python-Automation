@@ -13,17 +13,17 @@ from SmartApi import SmartConnect
 
 
 def _load_local_env():
-try:
-from dotenv import load_dotenv
+    try:
+        from dotenv import load_dotenv
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
-for env_file in ["secret.env", "secret.env.txt", ".env"]:
-env_path = os.path.join(base_dir, env_file)
-if os.path.exists(env_path):
-load_dotenv(env_path)
-return
-except ImportError:
-pass
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for env_file in ["secret.env", "secret.env.txt", ".env"]:
+            env_path = os.path.join(base_dir, env_file)
+            if os.path.exists(env_path):
+                load_dotenv(env_path)
+                return
+    except ImportError:
+        pass
 
 base_dir = os.path.dirname(os.path.abspath(__file__))
 for fname in ["secret.env", "secret.env.txt", ".env"]:
