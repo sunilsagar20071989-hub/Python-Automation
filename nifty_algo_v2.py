@@ -1170,3 +1170,74 @@ def run_algo():
                     if last_trade_dt is not None
                     else 0.0
                 )
+
+                if halted_reason:
+                    last_status = f"HALTED ({halted_reason})"
+                elif now < entry_after:
+                    last_status = f"Waiting till {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} AM"
+                elif now >= sq_off_dt:
+                    last_status = "Past 03:10 PM Square-off cutoff"
+                elif trades_today >= MAX_DAILY_TRADES:
+                    last_status = f"Daily trade limit reached ({trades_today}/{MAX_DAILY_TRADES})"
+                elif cooldown_rem > 0:
+                    last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
+                else:
+                    side, reason = evaluate_entry_conditions(df_15m, df_sig, vix, now)
+                    last_status = reason
+                    if side in ("CE", "PE"):
+                        oi_ok, oi_info = check_oi_and_pcr(client, side) if USE_OI_PCR_REJECTION else (True, "PCR:Bypassed")
+                        if not oi_ok:
+                            last_status = f"REJECTED by OC/PCR: {oi_info} | {reason}"
+                        else:
+                            spot_now = float(df_sig.iloc[-2]["close"]) if (USE_CLOSED_SIGNAL_CANDLE and len(df_sig) >= 2) else float(df_sig.iloc[-1]["close"])
+                            if nifty_df is None or nifty_df.empty:
+                                nifty_df = load_nifty_options_master()
+                            contract = select_itm_060_contract(nifty_df, spot_now, side)
+                            if contract is None:
+                                last_status = f"No 100-200pt ITM contract found for {side} @ {spot_now:.1f}"
+                            else:
+                                sym = str(contract.get("symbol", contract.get("tradingsymbol", "")))
+                                tok = str(contract.get("token", contract.get("symboltoken", "")))
+                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, 0.0)
+                                if entry_prem <= 0:
+                                    last_status = f"Invalid option LTP for {sym}"
+                                else:
+                                    accepted, status_tag = submit_order_with_book_tracking(
+                                        client, now, sym, tok, side, entry_prem, qty, reason, oi_info
+                                    )
+                                    if accepted:
+                                        mode_tag = "PAPER" if PAPER_TRADING else "LIVE"
+                                        trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, mode_tag)
+                                        trades_today += 1
+                                        last_status = f"ENTERED {side} {sym} @ {entry_prem:.2f} [{status_tag}]"
+                                        send_tg(
+                                            f"ENTRY ({side}) {sym} [{mode_tag}]\n"
+                                            f"Spot: {spot_now:.1f} | Strike: {contract['chosen_strike']} (ITM {contract['itm_depth_pts']} pts)\n"
+                                            f"Entry Prem: {entry_prem:.2f} | Qty: {qty}\n"
+                                            f"SL: {trade.sl_price:.2f} | Target: {trade.target_price:.2f}\n"
+                                            f"{reason}\n{oi_info}"
+                                        )
+                                    else:
+                                        rejected_count += 1
+                                        last_status = f"ORDER REJECTED ({status_tag}) for {sym}"
+
+            if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
+                last_hb = now
+                spot_hb = float(df_sig.iloc[-1]["close"]) if (df_sig is not None and not df_sig.empty) else 0.0
+                send_tg(
+                    f"Heartbeat ({now.strftime('%I:%M %p IST')})\n"
+                    f"Spot: {spot_hb:.1f} | VIX: {vix:.2f} | 15m: {macro_15m}\n"
+                    f"Trades: {trades_today}/{MAX_DAILY_TRADES} | Day PnL: Rs {day_pnl:.2f}\n"
+                    f"Status: {last_status}"
+                )
+
+        except Exception as exc:
+            err_trace = f"Main loop error: {exc}"
+            logger.exception(err_trace)
+            last_status = f"Loop Error: {type(exc).__name__}"
+
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+if __name__ == "__main__":
+    run_algo()
