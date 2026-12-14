@@ -1165,4 +1165,8 @@ def run_algo():
                     last_trade_dt = now
 
             else:
-                cooldown
+                cooldown_rem = (
+                    (COOLDOWN_MINUTES * 60.0 - (now - last_trade_dt).total_seconds()) / 60.0
+                    if last_trade_dt is not None
+                    else 0.0
+                )
