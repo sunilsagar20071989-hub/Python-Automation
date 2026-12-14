@@ -306,11 +306,6 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
 
 
 def connect_smartapi() -> SmartConnect:
-    if not TOTP_SECRET or TOTP_SECRET == "YOUR_TOTP_SECRET":
-        raise RuntimeError(
-            f"Invalid TOTP_SECRET (len={len(TOTP_SECRET)}). Check ANGEL_TOTP_SECRET / SMARTAPI_TOTP_SECRET."
-        )
-
     try:
         client = SmartConnect(api_key=API_KEY, timeout=25)
     except TypeError:
@@ -321,9 +316,7 @@ def connect_smartapi() -> SmartConnect:
     try:
         totp_code = pyotp.TOTP(TOTP_SECRET).now()
     except Exception as exc:
-        raise RuntimeError(
-            f"TOTP generation failed (len={len(TOTP_SECRET)}): {exc}. Verify Base32 TOTP secret."
-        ) from exc
+        raise RuntimeError(f"pyotp TOTP error (len={len(TOTP_SECRET)}): {exc}") from exc
 
     session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
