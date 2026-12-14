@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import atexit
 import html
 import logging
+import math
 import os
 import re
 import time
@@ -14,11 +15,12 @@ from SmartApi import SmartConnect
 
 
 def _load_local_env():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_candidates = ["secret.env", "secret.env.txt", ".env"]
     try:
         from dotenv import load_dotenv
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        for env_file in ["secret.env", "secret.env.txt", ".env"]:
+        for env_file in env_candidates:
             env_path = os.path.join(base_dir, env_file)
             if os.path.exists(env_path):
                 load_dotenv(env_path, override=False)
@@ -26,14 +28,14 @@ def _load_local_env():
     except ImportError:
         pass
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    for fname in ["secret.env", "secret.env.txt", ".env"]:
+    for fname in env_candidates:
         fpath = os.path.join(base_dir, fname)
         if os.path.exists(fpath):
             with open(fpath, "r", encoding="utf-8") as f:
                 for line in f:
-                    if line.strip() and not line.startswith("#") and "=" in line:
-                        k, v = line.strip().split("=", 1)
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        k, v = stripped.split("=", 1)
                         os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
             return
 
@@ -80,15 +82,15 @@ TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 TELEGRAM_BOT_TOKEN = _TOKEN
 TELEGRAM_CHAT_ID = _CHAT_ID
 
-PAPER_TRADING = True                  # True = 1-week real paper trade logging, False = Live orders
-LOG_TRADE_EVEN_WITHOUT_FUNDS = True   # Fund na ho tab bhi paper order book / alert show kare
-TRACK_REJECTED_IN_TRADES_BOOK = False # True karne par rejected signals trades_book_v2.csv mein bhi likhega
-USE_CLOSED_SIGNAL_CANDLE = True       # True = Closed candle (-2) par signal taaki forming candle loop na bane
-USE_OI_PCR_REJECTION = True           # True = Option Chain PCR filter entry se pehle active rahe
+PAPER_TRADING = True                   # True = 1-week real paper trade logging, False = Live orders
+LOG_TRADE_EVEN_WITHOUT_FUNDS = True    # Fund na ho tab bhi paper order book / alert show kare
+TRACK_REJECTED_IN_TRADES_BOOK = False  # True karne par rejected signals trades_book_v2.csv mein bhi likhega
+USE_CLOSED_SIGNAL_CANDLE = True        # True = Closed candle (-2) par signal taaki forming candle loop na bane
+USE_OI_PCR_REJECTION = True            # True = Option Chain PCR filter entry se pehle active rahe
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
-EXIT_AFTER_MARKET_CLOSE = True        # True = Market close ke baad open trade na ho toh clean exit
-COOLDOWN_MINUTES = 12                 # Trade ke baad repeat entry rokne ka cooldown
+EXIT_AFTER_MARKET_CLOSE = True         # True = Market close ke baad open trade na ho toh clean exit
+COOLDOWN_MINUTES = 12                  # Trade ke baad repeat entry rokne ka cooldown
 
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
@@ -103,28 +105,32 @@ LOTS_PER_TRADE = 1
 TARGET_DELTA = 0.60
 FALLBACK_ITM_OFFSET = 100
 
+ITM_MIN_OFFSET = 100
+ITM_MAX_OFFSET = 200
+ITM_PREFERRED_OFFSET = 150
+
 # Timing Rules
-ENTRY_START_TIME = (9, 45)            # Trade after 09:45 AM
-SQUARE_OFF_TIME = (15, 10)            # Auto square-off at 03:10 PM
-MARKET_CLOSE_TIME = (15, 25)          # Market session close cutoff
-MAX_HOLD_MINUTES = 45                 # Theta timeout if no target/SL in 45 mins
+ENTRY_START_TIME = (9, 45)             # Trade after 09:45 AM
+SQUARE_OFF_TIME = (15, 10)             # Auto square-off at 03:10 PM
+MARKET_CLOSE_TIME = (15, 25)           # Market session close cutoff
+MAX_HOLD_MINUTES = 45                  # Theta timeout if no target/SL in 45 mins
 
 # Opening, Location & Spike Rules (10-Day Nifty Chart Tuned)
-FLAT_OPEN_PCT = 0.15                  # Within +/-0.15% of prev_close => Flat open
-ALLOW_FLAT_OPEN_WITH_CONFIRM = True   # Flat open par 15m + EMA/RSI/ROC confirmation se trade allowed
-PULLBACK_EMA_TOL_PCT = 0.45           # 0.30% se 0.45% kiya taaki strong trend moves miss na hon
-MAX_CANDLE_RANGE_PCT = 0.75           # Avoid sudden wide spike candles
-SIGNAL_TIMEFRAME = "FIVE_MINUTE"      # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
+FLAT_OPEN_PCT = 0.15                   # Within +/-0.15% of prev_close => Flat open
+ALLOW_FLAT_OPEN_WITH_CONFIRM = True    # Flat open par 15m + EMA/RSI/ROC confirmation se trade allowed
+PULLBACK_EMA_TOL_PCT = 0.45            # Strong trend moves capture karne ke liye pullback tolerance
+MAX_CANDLE_RANGE_PCT = 0.75            # Avoid sudden wide spike candles
+SIGNAL_TIMEFRAME = "FIVE_MINUTE"       # "FIVE_MINUTE" or "FIFTEEN_MINUTE"
 
 # Indicator & Market Filters (Chart-Matched: EMA 9/21, RSI 14, ROC 9)
 EMA_FAST = 9
 EMA_SLOW = 21
 RSI_PERIOD = 14
 ROC_PERIOD = 9
-RSI_CE_MIN = 55.0                     # 60 se 55 kiya taaki early bullish momentum capture ho
-RSI_PE_MAX = 45.0                     # 40 se 45 kiya taaki Dec 10 / Dec 03 jaise downtrend miss na hon
-ROC_CE_MIN = 0.0                      # ROC(9) > 0 for CE
-ROC_PE_MAX = 0.0                      # ROC(9) < 0 for PE
+RSI_CE_MIN = 55.0
+RSI_PE_MAX = 45.0
+ROC_CE_MIN = 0.0
+ROC_PE_MAX = 0.0
 
 VIX_MIN = 10.0
 VIX_MAX = 24.0
@@ -132,10 +138,12 @@ PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
 # Per-Trade Risk / Reward & Breakeven (%)
-SL_PCT = 0.075                        # 7.5% Stop Loss on premium
-TARGET_PCT = 0.215                    # 21.50% Target on premium
-BREAKEVEN_TRIGGER_PCT = 0.09          # +9% gain par SL entry price (breakeven) par shift hoga
-EXIT_ON_MACRO_FLIP = True             # 15m macro trend opposite hone par exit
+SL_PCT = 0.075                         # 7.5% Stop Loss on premium
+TARGET_PCT = 0.215                     # 21.50% Target on premium
+BREAKEVEN_TRIGGER_PCT = 0.09           # +9.0% gain par SL breakeven/buffer par shift hoga
+BREAKEVEN_BUFFER_PCT = 0.005           # +0.5% slippage buffer taaki BE exit loss mein na badle
+COUNT_BE_AS_LOSS = False               # Breakeven exit ko full SL loss (1L) nahi ginenge
+EXIT_ON_MACRO_FLIP = True              # 15m macro trend opposite hone par exit
 
 # Daily Risk & Circuit Breakers
 MAX_DAILY_TRADES = 4
@@ -156,6 +164,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("NiftyAutoITMAlgoV2")
 
+
+def _fallback_is_after_eod_cutoff(now_ist: datetime | None = None) -> bool:
+    dt = now_ist or datetime.now(IST)
+    return (dt.hour, dt.minute) >= (15, 25)
+
+
 try:
     from nifty_v2_books_and_summary import (
         init_books as _v2_init_books,
@@ -163,8 +177,12 @@ try:
         record_trade_book,
         build_summary as _v2_build_summary,
         send_telegram as _v2_send_telegram,
-        is_after_eod_cutoff as _v2_is_after_eod_cutoff,
     )
+    try:
+        from nifty_v2_books_and_summary import is_after_eod_cutoff as _v2_is_after_eod_cutoff
+    except ImportError:
+        _v2_is_after_eod_cutoff = _fallback_is_after_eod_cutoff
+
     _v2_init_books()
 
     def _v2_on_exit() -> None:
@@ -190,7 +208,7 @@ except Exception as _v2_mod_err:
             "price": price,
             "qty": qty,
             "status": status,
-            "notes": notes,
+            "notes": str(notes).replace("\n", " ").replace(",", ";"),
         }
         pd.DataFrame([row]).to_csv(ORDERS_BOOK_FILE, mode="a", header=not exists, index=False)
 
@@ -204,8 +222,8 @@ except Exception as _v2_mod_err:
             "qty": qty,
             "entry_price": entry_price,
             "exit_price": exit_price,
-            "pnl": round(pnl, 2),
-            "exit_reason": exit_reason,
+            "pnl": round(float(pnl), 2),
+            "exit_reason": str(exit_reason).replace("\n", " ").replace(",", ";"),
             "mode": mode_tag,
         }
         pd.DataFrame([row]).to_csv(TRADES_BOOK_FILE, mode="a", header=not exists, index=False)
@@ -341,9 +359,7 @@ def connect_smartapi() -> SmartConnect:
     try:
         totp_code = pyotp.TOTP(TOTP_SECRET).now()
     except Exception as exc:
-        raise RuntimeError(
-            f"pyotp TOTP error (len={len(TOTP_SECRET)}): {exc}"
-        ) from exc
+        raise RuntimeError(f"pyotp TOTP error (len={len(TOTP_SECRET)}): {exc}") from exc
 
     session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
@@ -487,8 +503,6 @@ def get_india_vix(client: SmartConnect) -> float:
 
 
 def build_global_and_metals_snapshot() -> str:
-    import math
-
     tickers = {
         "S&P 500 (US)": "^GSPC",
         "Nasdaq (US)": "^IXIC",
@@ -577,8 +591,8 @@ def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
             oc = safe_api_call(client.getOptionChain, "NIFTY", "")
             data = oc.get("data") if isinstance(oc, dict) else None
             if isinstance(data, list) and len(data) > 0:
-                ce_oi = sum(float(x.get("ce", {}).get("oi", 0) or 0) for x in data)
-                pe_oi = sum(float(x.get("pe", {}).get("oi", 0) or 0) for x in data)
+                ce_oi = sum(float((x.get("ce") or {}).get("oi", 0) or 0) for x in data)
+                pe_oi = sum(float((x.get("pe") or {}).get("oi", 0) or 0) for x in data)
                 if ce_oi > 0:
                     pcr = pe_oi / ce_oi
                     if side == "CE" and pcr < PCR_CE_MIN:
@@ -589,11 +603,6 @@ def check_oi_and_pcr(client: SmartConnect, side: str) -> tuple[bool, str]:
     except Exception as exc:
         logger.debug(f"Option chain OI check fallback: {exc}")
     return True, "PCR/OI:Fallback_OK"
-
-
-ITM_MIN_OFFSET = 100
-ITM_MAX_OFFSET = 200
-ITM_PREFERRED_OFFSET = 150
 
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
@@ -664,12 +673,29 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     delta = out["close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
-    rs = gain / loss.replace(0, pd.NA)
-    out["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
+
+    rsi_series = pd.Series(50.0, index=out.index, dtype="float64")
+    both_zero = (gain == 0) & (loss == 0)
+    loss_zero_gain_pos = (loss == 0) & (gain > 0)
+    normal_mask = ~(both_zero | loss_zero_gain_pos)
+
+    rsi_series.loc[both_zero] = 50.0
+    rsi_series.loc[loss_zero_gain_pos] = 100.0
+    if normal_mask.any():
+        rs = gain.loc[normal_mask] / loss.loc[normal_mask]
+        rsi_series.loc[normal_mask] = 100.0 - (100.0 / (1.0 + rs))
+
+    out["rsi"] = rsi_series.fillna(50.0)
 
     # Chart-matched ROC(9) percentage change vs 9 candles ago
     prev_roc_base = out["close"].shift(ROC_PERIOD)
-    out["roc"] = (((out["close"] - prev_roc_base) / prev_roc_base) * 100.0).fillna(0.0)
+    valid_roc = prev_roc_base.notna() & (prev_roc_base != 0)
+    roc_series = pd.Series(0.0, index=out.index, dtype="float64")
+    if valid_roc.any():
+        roc_series.loc[valid_roc] = (
+            (out.loc[valid_roc, "close"] - prev_roc_base.loc[valid_roc]) / prev_roc_base.loc[valid_roc]
+        ) * 100.0
+    out["roc"] = roc_series.fillna(0.0)
     return out
 
 
@@ -831,28 +857,38 @@ def evaluate_entry_conditions(
 # 5. ORDER SUBMISSION, POSITION & DAILY CIRCUIT BREAKERS
 # =====================================================================
 class ActiveOptionTrade:
-    def __init__(self, symbol: str, token: str, side: str, entry_price: float, qty: int, mode_tag: str):
+    def __init__(
+        self,
+        symbol: str,
+        token: str,
+        side: str,
+        entry_price: float,
+        qty: int,
+        mode_tag: str,
+        entry_time: datetime | None = None,
+    ):
         self.symbol = symbol
         self.token = token
         self.side = side
-        self.entry_price = entry_price
-        self.qty = qty
+        self.entry_price = float(entry_price)
+        self.qty = int(qty)
         self.mode_tag = mode_tag
-        self.entry_time = datetime.now(IST)
-        self.sl_price = round(entry_price * (1.0 - SL_PCT), 2)
-        self.target_price = round(entry_price * (1.0 + TARGET_PCT), 2)
+        self.entry_time = entry_time or datetime.now(IST)
+        self.sl_price = round(self.entry_price * (1.0 - SL_PCT), 2)
+        self.target_price = round(self.entry_price * (1.0 + TARGET_PCT), 2)
         self.breakeven_moved = False
+        self.peak_pct = 0.0
 
 
 def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float) -> float:
     try:
-        q = client.ltpData(exchange, symbol, token)
-        ltp = q.get("data", {}).get("ltp")
-        if ltp and float(ltp) > 0:
+        q = safe_api_call(client.ltpData, exchange, symbol, token)
+        ltp = (q or {}).get("data", {}).get("ltp")
+        if ltp is not None and float(ltp) > 0:
             return float(ltp)
     except Exception:
         pass
-    return fallback
+    return float(fallback)
 
 
 def submit_order_with_book_tracking(
@@ -886,7 +922,7 @@ def submit_order_with_book_tracking(
             "quantity": str(qty),
         }
         try:
-            resp = client.placeOrder(order_payload)
+            resp = safe_api_call(client.placeOrder, order_payload)
             logger.info(f"Broker placeOrder response: {resp}")
             resp_str = str(resp).lower()
             is_rejected = (
@@ -990,23 +1026,34 @@ def _send_4pm_eod_summary(
     csv_pnl = day_pnl
 
     try:
-        df = pd.read_csv(ORDERS_BOOK_FILE)
-        if not df.empty:
-            total_rows = len(df)
-            status_col = "status" if "status" in df.columns else None
-            pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
+        if os.path.exists(ORDERS_BOOK_FILE):
+            df = pd.read_csv(ORDERS_BOOK_FILE, on_bad_lines="warn", engine="python")
+            if not df.empty:
+                if "timestamp" in df.columns:
+                    ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
+                    today_mask = ts_series.dt.strftime("%Y-%m-%d") == today_str
+                    if today_mask.any():
+                        df = df.loc[today_mask].copy()
 
-            if status_col:
-                s_series = df[status_col].astype(str)
-                csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
-                open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
-                closed_rows = int(
-                    s_series.str.contains("CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF", case=False, na=False).sum()
-                )
-            if pnl_col:
-                parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
-                if not parsed_pnl.empty:
-                    csv_pnl = float(parsed_pnl.sum())
+                total_rows = len(df)
+                status_col = "status" if "status" in df.columns else None
+                pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
+
+                if status_col:
+                    s_series = df[status_col].astype(str)
+                    csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
+                    open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
+                    closed_rows = int(
+                        s_series.str.contains(
+                            "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF|PAPER_EXECUTED",
+                            case=False,
+                            na=False,
+                        ).sum()
+                    )
+                if pnl_col:
+                    parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
+                    if not parsed_pnl.empty:
+                        csv_pnl = round(float(parsed_pnl.sum()), 2)
     except Exception as exc:
         logger.warning(f"4PM summary CSV read warning: {exc}")
 
@@ -1098,11 +1145,19 @@ def run_algo():
                 ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
                 elapsed_mins = (now - trade.entry_time).total_seconds() / 60.0
                 gain_pct = ((ltp - trade.entry_price) / trade.entry_price) if trade.entry_price > 0 else 0.0
+                trade.peak_pct = max(trade.peak_pct, gain_pct)
 
                 if not trade.breakeven_moved and gain_pct >= BREAKEVEN_TRIGGER_PCT:
-                    trade.sl_price = max(trade.sl_price, round(trade.entry_price, 2))
+                    be_sl = round(trade.entry_price * (1.0 + BREAKEVEN_BUFFER_PCT), 2)
+                    trade.sl_price = max(trade.sl_price, be_sl)
                     trade.breakeven_moved = True
-                    send_tg(f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} (LTP: {ltp:.2f})")
+                    try:
+                        send_tg(
+                            f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} "
+                            f"(+{BREAKEVEN_BUFFER_PCT*100:.1f}% buf | LTP: {ltp:.2f})"
+                        )
+                    except Exception as tg_exc:
+                        logger.warning(f"BE alert error: {tg_exc}")
 
                 macro_flipped = (
                     EXIT_ON_MACRO_FLIP
@@ -1116,10 +1171,14 @@ def run_algo():
                 outcome = "FLAT"
 
                 if ltp <= trade.sl_price:
+                    is_be_exit = bool(trade.breakeven_moved and trade.sl_price >= trade.entry_price)
                     exit_reason = (
-                        "Breakeven SL Hit" if trade.breakeven_moved and trade.sl_price >= trade.entry_price else "SL Hit"
+                        "Breakeven SL Hit" if is_be_exit else "SL Hit"
                     ) + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
-                    outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
+                    if is_be_exit and not COUNT_BE_AS_LOSS:
+                        outcome = "WIN" if ltp >= trade.entry_price else "FLAT"
+                    else:
+                        outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
                 elif ltp >= trade.target_price:
                     exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
                     outcome = "WIN"
@@ -1134,8 +1193,8 @@ def run_algo():
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
 
                 if exit_reason:
-                    pnl = (ltp - trade.entry_price) * trade.qty
-                    day_pnl += pnl
+                    pnl = round((ltp - trade.entry_price) * trade.qty, 2)
+                    day_pnl = round(day_pnl + pnl, 2)
 
                     if outcome == "LOSS":
                         consec_losses += 1
@@ -1151,22 +1210,33 @@ def run_algo():
                     elif trades_today >= MAX_DAILY_TRADES:
                         halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
 
-                    log_v2_order(
-                        now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
-                        status=f"RECORDED_{trade.mode_tag}", notes=exit_reason
-                    )
-                    log_v2_trade(
-                        trade.entry_time, now, trade.symbol, trade.side, trade.qty,
-                        trade.entry_price, ltp, pnl, exit_reason
-                    )
+                    try:
+                        log_v2_order(
+                            now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
+                            status=f"RECORDED_{trade.mode_tag}", notes=f"{exit_reason} | PnL:{pnl:.2f}"
+                        )
+                    except Exception as book_exc:
+                        logger.error(f"Exit order book log error: {book_exc}")
 
-                    send_tg(
-                        f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
-                        f"Reason: {exit_reason}\n"
-                        f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
-                        f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
-                        f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
-                    )
+                    try:
+                        log_v2_trade(
+                            trade.entry_time, now, trade.symbol, trade.side, trade.qty,
+                            trade.entry_price, ltp, pnl, exit_reason
+                        )
+                    except Exception as trd_exc:
+                        logger.error(f"Exit trade book log error: {trd_exc}")
+
+                    try:
+                        send_tg(
+                            f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
+                            f"Reason: {exit_reason}\n"
+                            f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
+                            f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
+                            f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
+                        )
+                    except Exception as tg_exc:
+                        logger.error(f"Exit Telegram alert error: {tg_exc}")
+
                     trade = None
                     last_trade_dt = now
 
@@ -1211,13 +1281,16 @@ def run_algo():
                         sig_idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(df_sig) >= 2) else -1
                         spot = float(df_sig.iloc[sig_idx]["close"])
                         contract = select_itm_060_contract(nifty_df, spot, side)
-                        if not contract:
+                        itm_depth = float(contract.get("itm_depth_pts", -1)) if isinstance(contract, dict) else -1.0
+
+                        if not contract or not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
                             rejected_count += 1
                             log_v2_order(
                                 now, f"NIFTY_{side}", side, "BUY", 0.0, qty,
-                                status="REJECTED_NO_CONTRACT", notes=f"Spot:{spot:.1f} | {reason}"
+                                status="REJECTED_NO_CONTRACT",
+                                notes=f"Spot:{spot:.1f} | ITM_Depth:{itm_depth:.1f} | {reason}"
                             )
-                            send_tg(f"Signal {side} at {spot:.1f}, par ITM contract nahi mila.")
+                            send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
                         else:
                             sym = contract["symbol"]
                             tok = str(contract["token"])
@@ -1228,12 +1301,14 @@ def run_algo():
                                 client, now, sym, tok, side, entry_prem, qty, reason, oi_info
                             )
                             if accepted:
-                                trade = ActiveOptionTrade(sym, tok, side, entry_prem, qty, status_tag)
+                                trade = ActiveOptionTrade(
+                                    sym, tok, side, entry_prem, qty, status_tag, entry_time=now
+                                )
                                 last_trade_dt = now
                                 trades_today += 1
                                 send_tg(
                                     f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                    f"Strike: {contract['chosen_strike']} (~{TARGET_DELTA:.2f} Delta) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
+                                    f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
                                     f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
                                     f"{reason} | {oi_info}"
                                 )
