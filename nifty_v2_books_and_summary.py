@@ -10,6 +10,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
+DEFAULT_EXCEL_FILE = "nifty_v2_report.xlsx"
 EOD_CUTOFF_HM = (15, 25)
 
 ORDERS_BOOK_COLUMNS = [
@@ -103,7 +104,7 @@ def _filter_by_date(df: pd.DataFrame, date_str: str) -> pd.DataFrame:
 
 
 def _safe_read_orders_csv(file_path: str) -> pd.DataFrame:
-    """11-column aur legacy 7-column (unquoted comma wale) orders CSV dono ko safely padhta hai."""
+    """11-column aur legacy 7-column orders CSV dono ko safely padhta hai."""
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
 
@@ -305,20 +306,22 @@ def load_orders_book(
     return df.reset_index(drop=True)
 
 
-def _pair_orders_pnl(orders_df: pd.DataFrame) -> tuple[float, int, list[str]]:
+def _pair_orders_pnl(orders_df: pd.DataFrame) -> tuple[float, int, list[dict]]:
     if orders_df.empty:
         return 0.0, 0, []
 
     open_legs: dict[tuple[str, str], list[dict]] = {}
     total_pnl = 0.0
     paired_count = 0
-    lines: list[str] = []
+    trade_rows: list[dict] = []
 
     for _, r in orders_df.iterrows():
+        ts_val = str(r.get("timestamp", "")).strip()
         sym = str(r.get("symbol", "")).strip()
         side = str(r.get("side", "")).strip().upper()
         action = str(r.get("action", "")).strip().upper()
         status = str(r.get("status", "")).strip().upper()
+        notes_val = str(r.get("notes", "")).strip()
         price = pd.to_numeric(r.get("price"), errors="coerce")
         qty = pd.to_numeric(r.get("qty"), errors="coerce")
 
@@ -330,23 +333,80 @@ def _pair_orders_pnl(orders_df: pd.DataFrame) -> tuple[float, int, list[str]]:
         key = (sym, side)
 
         if action == "BUY":
-            open_legs.setdefault(key, []).append({"price": p_val, "qty": q_val})
+            open_legs.setdefault(key, []).append({"time": ts_val, "price": p_val, "qty": q_val})
         elif "EXIT" in action or "SELL" in action:
             queue = open_legs.get(key)
             if queue:
                 leg = queue.pop(0)
                 m_qty = min(leg["qty"], q_val)
                 leg_pnl = round((p_val - leg["price"]) * m_qty, 2)
+                pnl_pct = round(((p_val - leg["price"]) / leg["price"]) * 100.0, 2) if leg["price"] > 0 else 0.0
                 total_pnl = round(total_pnl + leg_pnl, 2)
                 paired_count += 1
-                lines.append(f"  - {sym} ({side}): {leg['price']:.2f} -> {p_val:.2f} | PnL: Rs {leg_pnl:+.2f}")
+                trade_rows.append({
+                    "entry_time": leg["time"],
+                    "exit_time": ts_val,
+                    "symbol": sym,
+                    "side": side,
+                    "qty": m_qty,
+                    "entry_price": leg["price"],
+                    "exit_price": p_val,
+                    "pnl": leg_pnl,
+                    "pnl_pct": pnl_pct,
+                    "exit_reason": notes_val,
+                })
 
-    return total_pnl, paired_count, lines
+    return total_pnl, paired_count, trade_rows
 
 
 # =====================================================================
-# 2. EOD SUMMARY & TELEGRAM
+# 2. EXCEL EXPORT & TELEGRAM (TEXT + DOCUMENT)
 # =====================================================================
+def export_excel_report(
+    target_date: str | None = None,
+    orders_csv: str = ORDERS_BOOK_FILE,
+    trades_csv: str = TRADES_BOOK_FILE,
+    out_xlsx: str = DEFAULT_EXCEL_FILE,
+) -> str:
+    now_ist = datetime.now(IST)
+    date_str = target_date or now_ist.strftime("%Y-%m-%d")
+
+    orders_all = _safe_read_orders_csv(orders_csv) if os.path.exists(orders_csv) else pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
+    trades_all = _safe_read_trades_csv(trades_csv) if os.path.exists(trades_csv) else pd.DataFrame(columns=TRADES_BOOK_COLUMNS)
+
+    orders_day = _filter_by_date(orders_all, date_str)
+    trades_day = _filter_by_date(trades_all, date_str)
+
+    if trades_day.empty and not orders_day.empty:
+        _, _, paired_rows = _pair_orders_pnl(orders_day)
+        if paired_rows:
+            trades_day = pd.DataFrame(paired_rows)
+
+    summary_rows = [
+        {"Metric": "Report Date", "Value": date_str},
+        {"Metric": "Generated At (IST)", "Value": now_ist.strftime("%Y-%m-%d %H:%M:%S")},
+        {"Metric": "Orders Count (Day)", "Value": int(len(orders_day))},
+        {"Metric": "Trades Count (Day)", "Value": int(len(trades_day))},
+    ]
+
+    pnl_col = _find_col(trades_day, ["pnl", "realized_pnl", "net_pnl"]) if not trades_day.empty else None
+    if pnl_col:
+        day_pnl = round(float(pd.to_numeric(trades_day[pnl_col], errors="coerce").fillna(0.0).sum()), 2)
+        summary_rows.append({"Metric": "Day Realized PnL (Rs)", "Value": day_pnl})
+
+    parent = os.path.dirname(out_xlsx)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with pd.ExcelWriter(out_xlsx, engine="openpyxl") as writer:
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Summary", index=False)
+        trades_day.to_excel(writer, sheet_name="Trades_Day", index=False)
+        orders_day.to_excel(writer, sheet_name="Orders_Day", index=False)
+        orders_all.to_excel(writer, sheet_name="Orders_All", index=False)
+
+    return out_xlsx
+
+
 def send_telegram(text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -361,6 +421,33 @@ def send_telegram(text: str) -> bool:
         return ok
     except Exception as exc:
         print(f"[TG_ERROR] {exc}")
+        return False
+
+
+def send_telegram_document(file_path: str, caption: str = "") -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[INFO] TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID set nahi hai; file upload skip kiya gaya.")
+        return False
+    if not file_path or not os.path.exists(file_path):
+        print(f"[WARN] File nahi mili: {file_path}")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    try:
+        with open(file_path, "rb") as f:
+            resp = requests.post(
+                url,
+                data={"chat_id": chat_id, "caption": caption[:1000]},
+                files={"document": (os.path.basename(file_path), f)},
+                timeout=30,
+            )
+        ok = resp.status_code == 200
+        print(f"[TG_DOC_STATUS] {os.path.basename(file_path)} -> HTTP {resp.status_code} | ok={ok}")
+        return ok
+    except Exception as exc:
+        print(f"[TG_DOC_ERROR] {exc}")
         return False
 
 
@@ -425,7 +512,11 @@ def build_summary(
         mode_col = _find_col(orders_df, ["mode", "mode_tag", "trade_type"])
         action_col = _find_col(orders_df, ["action", "side_action"])
 
-        orders_pnl, paired_cnt, trade_lines = _pair_orders_pnl(orders_df)
+        orders_pnl, paired_cnt, paired_rows = _pair_orders_pnl(orders_df)
+        trade_lines = [
+            f"  - {r['symbol']} ({r['side']}): {r['entry_price']:.2f} -> {r['exit_price']:.2f} | PnL: Rs {r['pnl']:+.2f}"
+            for r in paired_rows
+        ]
 
         if mode_col or status_col:
             m_mask = (
@@ -467,24 +558,34 @@ def build_summary(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Nifty V2 CSV Books & EOD Summary Utility")
+    parser = argparse.ArgumentParser(description="Nifty V2 CSV Books, Excel & EOD Summary Utility")
     parser.add_argument("--init", action="store_true", help="Initialize CSV headers if missing")
     parser.add_argument("--summary", nargs="?", const="TODAY", default=None, help="Print/send summary (optional YYYY-MM-DD)")
+    parser.add_argument("--send-excel", action="store_true", help="Export .xlsx report and send via Telegram")
+    parser.add_argument("--send-csv", action="store_true", help="Send CSV files via Telegram")
+    parser.add_argument("--xlsx-file", default=DEFAULT_EXCEL_FILE, help="Output Excel filename")
     args = parser.parse_args()
 
     init_books()
+    target_date = None if (args.summary in (None, "TODAY")) else args.summary.strip()
+    date_label = target_date or datetime.now(IST).strftime("%Y-%m-%d")
 
-    if args.summary is not None:
-        target_date = None if args.summary == "TODAY" else args.summary.strip()
-        msg = build_summary(target_date=target_date)
-        print(msg)
-        send_telegram(msg)
-    elif args.init:
+    if args.init and args.summary is None and not args.send_excel and not args.send_csv:
         print(f"Initialized {ORDERS_BOOK_FILE} and {TRADES_BOOK_FILE}")
-    else:
-        msg = build_summary()
-        print(msg)
-        send_telegram(msg)
+        return
+
+    msg = build_summary(target_date=target_date)
+    print(msg)
+    send_telegram(msg)
+
+    if args.send_excel:
+        xlsx_path = export_excel_report(target_date=target_date, out_xlsx=args.xlsx_file)
+        send_telegram_document(xlsx_path, caption=f"Nifty V2 Excel Report ({date_label})")
+
+    if args.send_csv:
+        send_telegram_document(ORDERS_BOOK_FILE, caption=f"Orders Book CSV ({date_label})")
+        if os.path.exists(TRADES_BOOK_FILE) and os.path.getsize(TRADES_BOOK_FILE) > 0:
+            send_telegram_document(TRADES_BOOK_FILE, caption=f"Trades Book CSV ({date_label})")
 
 
 if __name__ == "__main__":
