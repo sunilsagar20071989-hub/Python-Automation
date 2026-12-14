@@ -139,3 +139,5 @@ def record_trade_book(
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
         writer.writerow(row)
+2026-12-14 10:23:00,2026-12-14 10:40:38,NIFTY15DEC2625850CE,CE,65,134.95,133.15,-117.0,Breakeven SL Hit (133.15 <= 134.95),PAPER
+2026-12-14 12:15:56,2026-12-14 12:25:17,NIFTY15DEC2625900PE,PE,65,156.35,144.0,-802.75,SL Hit (144.00 <= 144.62),PAPER
