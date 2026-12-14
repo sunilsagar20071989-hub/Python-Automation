@@ -1,71 +1,90 @@
-name: Nifty Algo V2 Runner
+name: Nifty Auto ITM Algo V2
 
 on:
   schedule:
-    # 09:10 AM IST = 03:40 AM UTC (Mon-Fri)
-    - cron: "40 3 * * 1-5"
+    # IST 09:15 AM = UTC 03:45 AM (Mon-Fri)
+    - cron: "45 3 * * 1-5"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: nifty-algo-v2-session
+  cancel-in-progress: false
+
 jobs:
-  run-nifty-algo:
+  run-nifty-v2:
     runs-on: ubuntu-latest
     timeout-minutes: 390
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Set up Python 3.12
+      - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas pyotp pytz requests python-dotenv yfinance smartapi-python logzero websocket-client
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install pandas requests pyotp smartapi-python
+          fi
 
-      - name: Restore trading books cache
-        id: cache-books
-        uses: actions/cache@v4
-        with:
-          path: |
-            orders_book_v2.csv
-            trades_book_v2.csv
-            nifty_auto_itm_algo_v2.log
-          key: nifty-v2-books-${{ github.run_number }}
-          restore-keys: |
-            nifty-v2-books-
+      - name: Initialize V2 CSV Books
+        run: |
+          python nifty_v2_books_and_summary.py --init
 
-      - name: Run Nifty Algo V2
+      - name: Run Nifty Auto ITM Algo V2
         env:
           TZ: Asia/Kolkata
-          PYTHONUNBUFFERED: "1"
-          SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
-          SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
-          SMARTAPI_MPIN: ${{ secrets.SMARTAPI_PIN }}
-          SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python nifty_algo_v2.py
+          SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
+          SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
+          SMARTAPI_PASSWORD: ${{ secrets.SMARTAPI_PASSWORD }}
+          SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
+        run: |
+          python nifty_algo_v2.py
 
-      - name: Save trading books cache
+      - name: Run EOD Books Summary
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            orders_book_v2.csv
-            trades_book_v2.csv
-            nifty_auto_itm_algo_v2.log
-          key: nifty-v2-books-${{ github.run_number }}-${{ github.run_id }}
+        env:
+          TZ: Asia/Kolkata
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python nifty_v2_books_and_summary.py --summary
 
-      - name: Upload trade books artifact
+      - name: Save V2 Books to Repository
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f orders_book_v2.csv trades_book_v2.csv 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "Update Nifty V2 paper trade books [skip ci]"
+            git pull --rebase --autostash origin HEAD || true
+            git push origin HEAD
+          else
+            echo "No CSV changes to commit."
+          fi
+
+      - name: Upload CSV Books & Logs Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nifty-v2-books-${{ github.run_number }}
+          name: nifty-v2-books-and-logs-${{ github.run_id }}
           path: |
             orders_book_v2.csv
             trades_book_v2.csv
-            nifty_auto_itm_algo_v2.log
+            *.log
           if-no-files-found: ignore
