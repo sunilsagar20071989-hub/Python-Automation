@@ -40,6 +40,7 @@ jobs:
       - name: Run Nifty Algo V2
         env:
           TZ: Asia/Kolkata
+          PYTHONUNBUFFERED: "1"
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
           ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
