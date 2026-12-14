@@ -19,7 +19,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -27,13 +26,14 @@ jobs:
           pip install pandas pyotp pytz requests python-dotenv yfinance smartapi-python
 
       - name: Restore trading books cache
+        id: cache-books
         uses: actions/cache@v4
         with:
           path: |
             orders_book_v2.csv
             trades_book_v2.csv
             nifty_auto_itm_algo_v2.log
-          key: nifty-v2-books-${{ github.run_id }}
+          key: nifty-v2-books-${{ github.run_number }}
           restore-keys: |
             nifty-v2-books-
 
@@ -47,6 +47,16 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python nifty_algo_v2.py
+
+      - name: Save trading books cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            orders_book_v2.csv
+            trades_book_v2.csv
+            nifty_auto_itm_algo_v2.log
+          key: nifty-v2-books-${{ github.run_number }}-${{ github.run_id }}
 
       - name: Upload trade books artifact
         if: always()
