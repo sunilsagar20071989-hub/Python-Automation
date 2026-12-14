@@ -36,8 +36,9 @@ jobs:
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
           else
-            pip install pandas requests pyotp smartapi-python
+            pip install pandas openpyxl requests pyotp smartapi-python
           fi
+          python -c "import openpyxl" 2>/dev/null || pip install openpyxl
 
       - name: Initialize V2 CSV Books
         run: |
@@ -55,14 +56,14 @@ jobs:
         run: |
           python nifty_algo_v2.py
 
-      - name: Run EOD Books Summary
+      - name: Send EOD Summary, Excel & CSV on Telegram
         if: always()
         env:
           TZ: Asia/Kolkata
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python nifty_v2_books_and_summary.py --summary
+          python nifty_v2_books_and_summary.py --summary --send-excel --send-csv
 
       - name: Save V2 Books to Repository
         if: always()
@@ -78,7 +79,7 @@ jobs:
             echo "No CSV changes to commit."
           fi
 
-      - name: Upload CSV Books & Logs Artifact
+      - name: Upload CSV Books, Excel & Logs Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -86,5 +87,6 @@ jobs:
           path: |
             orders_book_v2.csv
             trades_book_v2.csv
+            nifty_v2_report.xlsx
             *.log
           if-no-files-found: ignore
