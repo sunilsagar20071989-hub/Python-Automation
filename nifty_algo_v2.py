@@ -64,7 +64,8 @@ IST = pytz.timezone("Asia/Kolkata")
 API_KEY = os.getenv("ANGEL_API_KEY") or os.getenv("SMARTAPI_API_KEY", "YOUR_API_KEY")
 CLIENT_CODE = os.getenv("ANGEL_CLIENT_CODE") or os.getenv("SMARTAPI_CLIENT_CODE", "YOUR_CLIENT_CODE")
 MPIN = os.getenv("ANGEL_MPIN") or os.getenv("SMARTAPI_PIN", "YOUR_MPIN")
-TOTP_SECRET = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET", "YOUR_TOTP_SECRET")
+_RAW_TOTP = os.getenv("ANGEL_TOTP_SECRET") or os.getenv("SMARTAPI_TOTP_SECRET") or "YOUR_TOTP_SECRET"
+TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -152,7 +153,6 @@ try:
         record_trade_book,
         build_summary as _v2_build_summary,
         send_telegram as _v2_send_telegram,
-        is_after_eod_cutoff as _v2_is_after_eod_cutoff,
     )
     _v2_init_books()
 
@@ -160,7 +160,8 @@ try:
         try:
             _msg = _v2_build_summary()
             print(_msg, flush=True)
-            if _v2_is_after_eod_cutoff():
+            _now_ist = datetime.now(IST)
+            if (_now_ist.hour, _now_ist.minute) >= (15, 30):
                 _v2_send_telegram(_msg)
         except Exception as _ex_err:
             print(f"[V2_EXIT_SUMMARY_ERR] {_ex_err}", flush=True)
@@ -310,6 +311,11 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
 
 
 def connect_smartapi() -> SmartConnect:
+    if not TOTP_SECRET or TOTP_SECRET == "YOUR_TOTP_SECRET":
+        raise RuntimeError(
+            f"Invalid TOTP_SECRET (len={len(TOTP_SECRET)}). Check ANGEL_TOTP_SECRET / SMARTAPI_TOTP_SECRET."
+        )
+
     try:
         client = SmartConnect(api_key=API_KEY, timeout=25)
     except TypeError:
@@ -317,7 +323,13 @@ def connect_smartapi() -> SmartConnect:
         if getattr(client, "timeout", None) is not None:
             client.timeout = 25
 
-    totp_code = pyotp.TOTP(TOTP_SECRET).now()
+    try:
+        totp_code = pyotp.TOTP(TOTP_SECRET).now()
+    except Exception as exc:
+        raise RuntimeError(
+            f"TOTP generation failed (len={len(TOTP_SECRET)}): {exc}. Verify Base32 TOTP secret."
+        ) from exc
+
     session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
     if not session or not session.get("status"):
         raise RuntimeError(f"SmartAPI login failed: {session}")
@@ -587,7 +599,6 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     if exp_df.empty:
         return None
 
-    # Scrip master mein kabhi strike paise (*100) mein aur kabhi direct points mein hota hai
     raw_strikes = pd.to_numeric(exp_df["strike"], errors="coerce").dropna()
     if raw_strikes.empty:
         return None
@@ -595,16 +606,13 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     scale = 100.0 if raw_strikes.median() > spot * 10 else 1.0
     exp_df["strike_pts"] = exp_df["strike"] / scale
 
-    # Exact 100 se 200 points ITM range ke strikes filter karein
     if side == "CE":
-        # CE ke liye ITM strike spot se neeche hota hai: spot - 200 <= strike <= spot - 100
         itm_df = exp_df[
             (exp_df["strike_pts"] <= spot - ITM_MIN_OFFSET)
             & (exp_df["strike_pts"] >= spot - ITM_MAX_OFFSET)
         ].copy()
         ideal_strike = round((spot - ITM_PREFERRED_OFFSET) / 50) * 50
     else:
-        # PE ke liye ITM strike spot se upar hota hai: spot + 100 <= strike <= spot + 200
         itm_df = exp_df[
             (exp_df["strike_pts"] >= spot + ITM_MIN_OFFSET)
             & (exp_df["strike_pts"] <= spot + ITM_MAX_OFFSET)
@@ -614,14 +622,12 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     if itm_df.empty:
         return None
 
-    # 150 pts ITM ke sabse kareeb wala valid ITM strike chunein
     itm_df["dist_from_ideal"] = (itm_df["strike_pts"] - ideal_strike).abs()
     itm_df = itm_df.sort_values(["dist_from_ideal", "strike_pts"])
 
     best_row = itm_df.iloc[0]
     chosen_st = int(round(float(best_row["strike_pts"])))
 
-    # Final safety guard: kabhi bhi 100 pts se kam ITM na ho
     itm_depth = (spot - chosen_st) if side == "CE" else (chosen_st - spot)
     if not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
         return None
@@ -632,8 +638,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["target_delta"] = TARGET_DELTA
     return row
 
-    return None
-    
+
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (CHART-MATCHED)
 # =====================================================================
@@ -648,7 +653,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     rs = gain / loss.replace(0, pd.NA)
     out["rsi"] = (100 - (100 / (1 + rs))).fillna(50.0)
 
-    # Chart-matched ROC(9) percentage change vs 9 candles ago
     prev_roc_base = out["close"].shift(ROC_PERIOD)
     out["roc"] = (((out["close"] - prev_roc_base) / prev_roc_base) * 100.0).fillna(0.0)
     return out
@@ -658,7 +662,6 @@ def get_macro_trend_15m(df_15m: pd.DataFrame) -> str:
     if df_15m is None or df_15m.empty or len(df_15m) < 25:
         return "NEUTRAL"
     ind_15m = add_indicators(df_15m)
-    # 15m macro par closed candle (-2) use karenge taaki forming candle ka flicker na aaye
     idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(ind_15m) >= 3) else -1
     last_15m = ind_15m.iloc[idx]
     ema9_15m = float(last_15m["ema_9"])
@@ -733,7 +736,6 @@ def evaluate_entry_conditions(
     if ind_sig is None or len(ind_sig) < min_rows:
         return None, "Insufficient indicator rows"
 
-    # Closed signal candle (-2 vs -3) taaki intra-candle forming noise se fake trigger na aaye
     curr = ind_sig.iloc[-2] if USE_CLOSED_SIGNAL_CANDLE else ind_sig.iloc[-1]
     prev = ind_sig.iloc[-3] if USE_CLOSED_SIGNAL_CANDLE else ind_sig.iloc[-2]
 
@@ -759,7 +761,6 @@ def evaluate_entry_conditions(
     near_prev_close = abs((spot - prev_close) / prev_close) * 100.0 <= PULLBACK_EMA_TOL_PCT
     near_21_ema = abs((spot - ema21) / ema21) * 100.0 <= PULLBACK_EMA_TOL_PCT if ema21 > 0 else False
 
-    # Fresh 9x21 crossover par distance tolerance bypass hogi (strong breakout days ke liye)
     is_fresh_cross = bull_cross or bear_cross
     loc_ok = near_prev_close or near_21_ema or is_fresh_cross
 
@@ -947,7 +948,8 @@ def submit_order_with_book_tracking(
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
     return True, status_tag
-    
+
+
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
