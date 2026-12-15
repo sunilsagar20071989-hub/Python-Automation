@@ -139,8 +139,8 @@ PCR_PE_MAX = 1.30
 
 # Per-Trade Risk / Reward & Breakeven (%)
 SL_PCT = 0.075                         # 7.5% Stop Loss on premium
-TARGET_PCT = 0.215                     # 21.50% Target on premium
-BREAKEVEN_TRIGGER_PCT = 0.09           # +9.0% gain par SL breakeven/buffer par shift hoga
+TARGET_PCT = 0.160                     # 16.00% Target on premium
+BREAKEVEN_TRIGGER_PCT = 0.070          # +7.0% gain par SL breakeven/buffer par shift hoga
 BREAKEVEN_BUFFER_PCT = 0.005           # +0.5% slippage buffer taaki BE exit loss mein na badle
 COUNT_BE_AS_LOSS = False               # Breakeven exit ko full SL loss (1L) nahi ginenge
 EXIT_ON_MACRO_FLIP = True              # 15m macro trend opposite hone par exit
@@ -660,7 +660,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["chosen_strike"] = chosen_st
     row["itm_depth_pts"] = round(itm_depth, 1)
     row["target_delta"] = TARGET_DELTA
-    return row
+    return row  
     
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (CHART-MATCHED)
@@ -1001,7 +1001,7 @@ def submit_order_with_book_tracking(
         status=status_tag,
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
-    return True, status_tag
+    return True, status_tag    
     
 # =====================================================================
 # 6. MAIN ALGO LOOP
