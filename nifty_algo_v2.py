@@ -97,7 +97,7 @@ TRADES_BOOK_FILE = "trades_book_v2.csv"
 
 # Nifty & Option Settings (Buyer Only: CE & PE)
 NIFTY_SPOT_TOKEN = "99926000"
-INDIA_VIX_TOKEN = "99926009"
+INDIA_VIX_TOKEN = _get_env_clean("INDIA_VIX_TOKEN", default="99926009")
 NIFTY_EXCHANGE = "NSE"
 OPTION_EXCHANGE = "NFO"
 LOT_QTY = 65
@@ -149,7 +149,6 @@ EXIT_ON_MACRO_FLIP = True              # 15m macro trend opposite hone par exit
 MAX_DAILY_TRADES = 4
 MAX_CONSECUTIVE_LOSSES = 2
 MAX_CONSECUTIVE_WINS = 3
-
 
 # =====================================================================
 # 2. LOGGING, BOOK WRAPPERS & TELEGRAM
