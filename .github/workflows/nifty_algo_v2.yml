@@ -41,6 +41,8 @@ jobs:
           python -c "import pandas, openpyxl, pytz, requests, logzero"
 
       - name: Initialize V2 CSV Books
+        env:
+          TZ: Asia/Kolkata
         run: |
           python nifty_v2_books_and_summary.py --init
 
@@ -64,10 +66,17 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python nifty_v2_books_and_summary.py --summary --send-excel --send-csv
+          NOW_HM=$(TZ=Asia/Kolkata date +%H%M)
+          if [ "$NOW_HM" -ge "1525" ]; then
+            python nifty_v2_books_and_summary.py --summary --send-excel --send-csv
+          else
+            echo "Skipping EOD Telegram summary before 15:25 IST (current IST: $NOW_HM)"
+          fi
 
       - name: Save V2 Books to Repository
         if: always()
+        env:
+          TZ: Asia/Kolkata
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -75,7 +84,7 @@ jobs:
           if ! git diff --staged --quiet; then
             git commit -m "Update Nifty V2 paper trade books [skip ci]"
             git pull --rebase --autostash origin HEAD || true
-            git push origin HEAD
+            git push origin HEAD || true
           else
             echo "No CSV changes to commit."
           fi
