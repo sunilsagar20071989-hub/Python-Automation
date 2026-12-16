@@ -1108,25 +1108,24 @@ def _send_4pm_eod_summary(
                 if "timestamp" in df.columns:
                     ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
                     today_mask = ts_series.dt.strftime("%Y-%m-%d") == today_str
-                    if today_mask.any():
-                        df = df.loc[today_mask].copy()
+                    df = df.loc[today_mask].copy() if today_mask.any() else df.iloc[0:0].copy()
 
                 total_rows = len(df)
                 status_col = "status" if "status" in df.columns else None
                 pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
 
-                if status_col:
+                if status_col and not df.empty:
                     s_series = df[status_col].astype(str)
                     csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
                     open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
                     closed_rows = int(
                         s_series.str.contains(
-                            "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF|PAPER_EXECUTED",
+                            "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF",
                             case=False,
                             na=False,
                         ).sum()
                     )
-                if pnl_col:
+                if pnl_col and not df.empty:
                     parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
                     if not parsed_pnl.empty:
                         csv_pnl = round(float(parsed_pnl.sum()), 2)
@@ -1152,11 +1151,17 @@ def run_algo():
     sent_brief_tags: set[str] = set()
     eod_summary_state: dict[str, str] = {}
 
+    risk_line = (
+        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+        if USE_FIXED_INR_TARGETS
+        else f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | BE: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+    )
+
     send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
-        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
+        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {qty} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
-        f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | BE: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+        f"{risk_line}"
     )
 
     client: SmartConnect | None = None
@@ -1219,57 +1224,38 @@ def run_algo():
 
             if trade is not None:
                 ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
-                elapsed_mins = (now - trade.entry_time).total_seconds() / 60.0
-                gain_pct = ((ltp - trade.entry_price) / trade.entry_price) if trade.entry_price > 0 else 0.0
-                trade.peak_pct = max(trade.peak_pct, gain_pct)
+                should_exit, eval_reason = trade.evaluate_exit(ltp, now, macro_trend=macro_15m)
 
-                if not trade.breakeven_moved and gain_pct >= BREAKEVEN_TRIGGER_PCT:
-                    be_sl = round(trade.entry_price * (1.0 + BREAKEVEN_BUFFER_PCT), 2)
-                    trade.sl_price = max(trade.sl_price, be_sl)
-                    trade.breakeven_moved = True
+                if trade.lock_alert_pending:
+                    trade.lock_alert_pending = False
+                    lock_inr_label = f"Rs +{PROFIT_LOCK_INR:.0f}" if USE_FIXED_INR_TARGETS else f"+{BREAKEVEN_TRIGGER_PCT*100:.1f}%"
                     try:
                         send_tg(
-                            f"BREAKEVEN SL SET | {trade.symbol} SL moved to {trade.sl_price:.2f} "
-                            f"(+{BREAKEVEN_BUFFER_PCT*100:.1f}% buf | LTP: {ltp:.2f})"
+                            f"PROFIT LOCK SET ({lock_inr_label}) | {trade.symbol} SL locked at {trade.sl_price:.2f} "
+                            f"(Target: {trade.target_price:.2f} | LTP: {ltp:.2f})"
                         )
                     except Exception as tg_exc:
-                        logger.warning(f"BE alert error: {tg_exc}")
-
-                macro_flipped = (
-                    EXIT_ON_MACRO_FLIP
-                    and (
-                        (trade.side == "CE" and macro_15m == "BEARISH")
-                        or (trade.side == "PE" and macro_15m == "BULLISH")
-                    )
-                )
+                        logger.warning(f"Profit lock alert error: {tg_exc}")
 
                 exit_reason = None
                 outcome = "FLAT"
 
-                if ltp <= trade.sl_price:
-                    is_be_exit = bool(trade.breakeven_moved and trade.sl_price >= trade.entry_price)
-                    exit_reason = (
-                        "Breakeven SL Hit" if is_be_exit else "SL Hit"
-                    ) + f" ({ltp:.2f} <= {trade.sl_price:.2f})"
-                    if is_be_exit and not COUNT_BE_AS_LOSS:
-                        outcome = "WIN" if ltp >= trade.entry_price else "FLAT"
+                if should_exit and eval_reason:
+                    exit_reason = eval_reason
+                    if "Profit Lock Hit" in eval_reason:
+                        outcome = "WIN" if COUNT_BE_AS_LOSS is False else ("LOSS" if ltp < trade.entry_price else "WIN")
+                    elif "Target Hit" in eval_reason:
+                        outcome = "WIN"
+                    elif "SL Hit" in eval_reason:
+                        outcome = "LOSS" if ltp <= trade.entry_price else "WIN"
                     else:
-                        outcome = "LOSS" if ltp < trade.entry_price else ("WIN" if ltp > trade.entry_price else "FLAT")
-                elif ltp >= trade.target_price:
-                    exit_reason = f"Target Hit ({ltp:.2f} >= {trade.target_price:.2f})"
-                    outcome = "WIN"
-                elif macro_flipped:
-                    exit_reason = f"15m Macro Flipped to {macro_15m}"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
-                elif elapsed_mins >= MAX_HOLD_MINUTES:
-                    exit_reason = f"45-Min Timeout ({elapsed_mins:.1f}m)"
-                    outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
+                        outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
                 elif now >= sq_off_dt:
                     exit_reason = "03:10 PM Square-off"
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
 
                 if exit_reason:
-                    pnl = round((ltp - trade.entry_price) * trade.qty, 2)
+                    pnl = trade.unrealized_pnl(ltp)
                     day_pnl = round(day_pnl + pnl, 2)
 
                     if outcome == "LOSS":
@@ -1382,10 +1368,17 @@ def run_algo():
                                 )
                                 last_trade_dt = now
                                 trades_today += 1
+                                level_summary = (
+                                    f"SL: {trade.sl_price:.2f} (-Rs {MAX_LOSS_INR:.0f}) | "
+                                    f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
+                                    f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
+                                    if USE_FIXED_INR_TARGETS
+                                    else f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)"
+                                )
                                 send_tg(
                                     f"ENTRY ({side}) {sym} [{status_tag}]\n"
                                     f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt) | Prem: {entry_prem:.2f} | Qty: {qty}\n"
-                                    f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)\n"
+                                    f"{level_summary}\n"
                                     f"{reason} | {oi_info}"
                                 )
                             else:
