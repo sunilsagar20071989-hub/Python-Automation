@@ -59,7 +59,7 @@ jobs:
         run: |
           python nifty_algo_v2.py
 
-      - name: Send EOD Summary, Excel & CSV on Telegram
+      - name: Send EOD Excel & CSV on Telegram
         if: always()
         env:
           TZ: Asia/Kolkata
@@ -68,9 +68,9 @@ jobs:
         run: |
           NOW_HM=$(TZ=Asia/Kolkata date +%H%M)
           if [ "$NOW_HM" -ge "1525" ]; then
-            python nifty_v2_books_and_summary.py --summary --send-excel --send-csv
+            python nifty_v2_books_and_summary.py --send-excel --send-csv
           else
-            echo "Skipping EOD Telegram summary before 15:25 IST (current IST: $NOW_HM)"
+            echo "Skipping EOD Excel/CSV before 15:25 IST (current IST: $NOW_HM)"
           fi
 
       - name: Save V2 Books to Repository
