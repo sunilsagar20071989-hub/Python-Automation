@@ -137,12 +137,19 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
-# Per-Trade Risk / Reward & Breakeven (%)
+# Per-Trade Monetary Risk / Profit Lock / Target (INR for LOT_QTY * LOTS_PER_TRADE)
+USE_FIXED_INR_TARGETS = True           # True = Fixed INR levels (for 1 lot = 65 qty -> Rs -1000 / +1500 / +2500)
+MAX_LOSS_INR = 1000.0                  # Max loss per trade: Rs -1,000 (~15.38 pts on 65 qty)
+PROFIT_LOCK_INR = 1500.0               # Profit lock level: Rs +1,500 (~23.08 pts on 65 qty)
+MAX_TARGET_INR = 2500.0                # Max target per trade: Rs +2,500 (~38.46 pts on 65 qty)
+PROFIT_LOCK_BUFFER_INR = 0.0           # Optional INR adjustment above/below +1,500 lock level
+
+# Fallback % values (used when USE_FIXED_INR_TARGETS = False)
 SL_PCT = 0.075                         # 7.5% Stop Loss on premium
 TARGET_PCT = 0.160                     # 16.00% Target on premium
 BREAKEVEN_TRIGGER_PCT = 0.070          # +7.0% gain par SL breakeven/buffer par shift hoga
 BREAKEVEN_BUFFER_PCT = 0.005           # +0.5% slippage buffer taaki BE exit loss mein na badle
-COUNT_BE_AS_LOSS = False               # Breakeven exit ko full SL loss (1L) nahi ginenge
+COUNT_BE_AS_LOSS = False               # Breakeven / profit-lock exit ko full SL loss (1L) nahi ginenge
 EXIT_ON_MACRO_FLIP = True              # 15m macro trend opposite hone par exit
 
 # Daily Risk & Circuit Breakers
@@ -488,16 +495,17 @@ def send_previous_day_summary(client: SmartConnect):
 
 
 def get_india_vix(client: SmartConnect) -> float:
-    try:
-        q = safe_api_call(client.ltpData, NIFTY_EXCHANGE, "INDIA VIX", INDIA_VIX_TOKEN)
-        val = (q or {}).get("data", {}).get("ltp")
-        if val is not None:
-            vix_val = float(val)
-            if 5.0 <= vix_val <= 60.0:
-                return vix_val
-            logger.warning(f"Abnormal VIX value ignored: {vix_val} (check INDIA_VIX_TOKEN)")
-    except Exception as exc:
-        logger.debug(f"VIX fetch fallback: {exc}")
+    for vix_tok in (INDIA_VIX_TOKEN, "99926009"):
+        try:
+            q = safe_api_call(client.ltpData, NIFTY_EXCHANGE, "INDIA VIX", str(vix_tok))
+            val = (q or {}).get("data", {}).get("ltp")
+            if val is not None:
+                vix_val = float(val)
+                if 5.0 <= vix_val <= 60.0:
+                    return vix_val
+                logger.warning(f"Abnormal VIX value ignored ({vix_tok}): {vix_val}")
+        except Exception as exc:
+            logger.debug(f"VIX fetch fallback ({vix_tok}): {exc}")
     return 15.0
 
 
@@ -870,13 +878,82 @@ class ActiveOptionTrade:
         self.token = token
         self.side = side
         self.entry_price = float(entry_price)
-        self.qty = int(qty)
+        self.qty = max(1, int(qty))
         self.mode_tag = mode_tag
         self.entry_time = entry_time or datetime.now(IST)
-        self.sl_price = round(self.entry_price * (1.0 - SL_PCT), 2)
-        self.target_price = round(self.entry_price * (1.0 + TARGET_PCT), 2)
-        self.breakeven_moved = False
+
+        if USE_FIXED_INR_TARGETS:
+            loss_pts = MAX_LOSS_INR / self.qty
+            lock_pts = PROFIT_LOCK_INR / self.qty
+            locked_sl_pts = (PROFIT_LOCK_INR + PROFIT_LOCK_BUFFER_INR) / self.qty
+            target_pts = MAX_TARGET_INR / self.qty
+        else:
+            loss_pts = self.entry_price * SL_PCT
+            lock_pts = self.entry_price * BREAKEVEN_TRIGGER_PCT
+            locked_sl_pts = self.entry_price * (BREAKEVEN_TRIGGER_PCT + BREAKEVEN_BUFFER_PCT)
+            target_pts = self.entry_price * TARGET_PCT
+
+        self.initial_sl_price = round(max(0.05, self.entry_price - loss_pts), 2)
+        self.sl_price = self.initial_sl_price
+        self.lock_trigger_price = round(self.entry_price + lock_pts, 2)
+        self.locked_sl_price = round(max(0.05, self.entry_price + locked_sl_pts), 2)
+        self.target_price = round(self.entry_price + target_pts, 2)
+
+        self.profit_locked = False
+        self.breakeven_moved = False  # Backward compatibility alias
+        self.lock_alert_pending = False
+        self.peak_price = float(self.entry_price)
         self.peak_pct = 0.0
+
+    def unrealized_pnl(self, ltp: float) -> float:
+        return round((float(ltp) - self.entry_price) * self.qty, 2)
+
+    def update_and_check_lock(self, ltp: float) -> bool:
+        ltp = float(ltp)
+        if ltp > self.peak_price:
+            self.peak_price = ltp
+        if self.entry_price > 0:
+            cur_pct = ((ltp - self.entry_price) / self.entry_price) * 100.0
+            if cur_pct > self.peak_pct:
+                self.peak_pct = round(cur_pct, 2)
+
+        if not self.profit_locked and ltp >= self.lock_trigger_price:
+            self.profit_locked = True
+            self.breakeven_moved = True
+            self.sl_price = self.locked_sl_price
+            self.lock_alert_pending = True
+            return True
+        return False
+
+    def evaluate_exit(self, ltp: float, now_ist: datetime, macro_trend: str = "") -> tuple[bool, str]:
+        ltp = float(ltp)
+        self.update_and_check_lock(ltp)
+
+        # 1. Max Profit Target (+Rs 2,500 on 65 qty)
+        if ltp >= self.target_price:
+            return True, f"Target Hit ({ltp:.2f} >= {self.target_price:.2f})"
+
+        # 2. Profit Lock Hit (+Rs 1,500 locked SL once triggered)
+        if self.profit_locked and ltp <= self.sl_price:
+            return True, f"Profit Lock Hit ({ltp:.2f} <= {self.sl_price:.2f})"
+
+        # 3. Initial Max Loss SL (-Rs 1,000 on 65 qty before profit lock)
+        if (not self.profit_locked) and (ltp <= self.sl_price):
+            return True, f"SL Hit ({ltp:.2f} <= {self.sl_price:.2f})"
+
+        # 4. 15m Macro Flip Exit
+        if EXIT_ON_MACRO_FLIP and macro_trend:
+            if self.side == "CE" and macro_trend == "BEARISH":
+                return True, "15m Macro Flipped BEARISH"
+            if self.side == "PE" and macro_trend == "BULLISH":
+                return True, "15m Macro Flipped BULLISH"
+
+        # 5. Theta / Max Hold Time Exit
+        held_mins = (now_ist - self.entry_time).total_seconds() / 60.0
+        if held_mins >= MAX_HOLD_MINUTES:
+            return True, f"Max Hold Time Reached ({int(held_mins)}m >= {MAX_HOLD_MINUTES}m)"
+
+        return False, ""
 
 
 def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float) -> float:
@@ -1000,7 +1077,7 @@ def submit_order_with_book_tracking(
         status=status_tag,
         notes=f"{reason} | {oi_info} | Req:{req_margin:.0f}, Avail:{avail_margin:.0f}"
     )
-    return True, status_tag    
+    return True, status_tag   
     
 # =====================================================================
 # 6. MAIN ALGO LOOP
