@@ -35,9 +35,8 @@ jobs:
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
           else
-            pip install pandas openpyxl pytz requests pyotp logzero websocket-client smartapi-python
+            pip install pandas openpyxl pytz requests pyotp logzero websocket-client smartapi-python python-dotenv
           fi
-          pip install pytz openpyxl logzero websocket-client
           python -c "import pandas, openpyxl, pytz, requests, logzero"
 
       - name: Initialize V2 CSV Books
@@ -46,9 +45,10 @@ jobs:
         run: |
           python nifty_v2_books_and_summary.py --init
 
-      - name: Run Nifty Auto ITM Algo V2
+      - name: Run Nifty Auto ITM Algo V2 (P2)
         env:
           TZ: Asia/Kolkata
+          INDIA_VIX_TOKEN: "99926009"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
@@ -68,7 +68,7 @@ jobs:
         run: |
           NOW_HM=$(TZ=Asia/Kolkata date +%H%M)
           if [ "$NOW_HM" -ge "1525" ]; then
-            python nifty_v2_books_and_summary.py --send-excel --send-csv
+            python nifty_v2_books_and_summary.py --send-excel --send-csv || true
           else
             echo "Skipping EOD Excel/CSV before 15:25 IST (current IST: $NOW_HM)"
           fi
@@ -82,9 +82,9 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -f orders_book_v2.csv trades_book_v2.csv 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "Update Nifty V2 paper trade books [skip ci]"
-            git pull --rebase --autostash origin HEAD || true
-            git push origin HEAD || true
+            git commit -m "Update Nifty V2 P2 paper trade books [skip ci]"
+            git pull --rebase --autostash || true
+            git push || true
           else
             echo "No CSV changes to commit."
           fi
