@@ -1,105 +1,80 @@
-name: Nifty Auto ITM Algo V2
+name: Nifty Algo V2 (Shadow OI Mode)
 
 on:
   schedule:
-    # IST 09:15 AM = UTC 03:45 AM (Mon-Fri)
-    - cron: "45 3 * * 1-5"
+    # 03:40 UTC = 09:10 IST (Mon-Fri) -> Pre-market start before 09:45 entry gate
+    - cron: "40 3 * * 1-5"
   workflow_dispatch:
+    inputs:
+      paper_trading:
+        description: "Run in paper trading mode (true/false)"
+        required: false
+        default: "true"
+      oi_shadow_only:
+        description: "Keep Option Chain OI filter in shadow log-only mode (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
 
-concurrency:
-  group: nifty-algo-v2-session
-  cancel-in-progress: false
-
 jobs:
-  run-nifty-v2:
-    runs-on: ubuntu-latest
+  run-nifty-algo-v2:
+    runs-on: windows-latest
     timeout-minutes: 390
+
+    env:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
+      PAPER_TRADING: ${{ github.event.inputs.paper_trading || 'true' }}
+      OI_SHADOW_ONLY: ${{ github.event.inputs.oi_shadow_only || 'true' }}
+      REJECT_ON_OC_FALLBACK: "true"
+      OC_MAX_AGE_SEC: "180.0"
+      OI_SHADOW_LOG_FILE: "logs/oi_shadow_decisions.csv"
+      SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
+      SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
+      SMARTAPI_MPIN: ${{ secrets.SMARTAPI_MPIN }}
+      SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install pandas openpyxl pytz requests pyotp logzero websocket-client smartapi-python python-dotenv
-          fi
-          python -c "import pandas, openpyxl, pytz, requests, logzero"
+          if exist requirements.txt (pip install -r requirements.txt) else (pip install pandas pyotp pytz requests smartapi-python python-dotenv)
 
-      - name: Initialize V2 CSV Books
-        env:
-          TZ: Asia/Kolkata
+      - name: Verify syntax & imports
         run: |
-          python nifty_v2_books_and_summary.py --init
+          python -m py_compile nifty_algo_v2.py
+          if exist nifty_oi_filter.py python -m py_compile nifty_oi_filter.py
+          if exist p2_guards.py python -m py_compile p2_guards.py
 
-      - name: Run Nifty Auto ITM Algo V2 (P2)
-        env:
-          TZ: Asia/Kolkata
-          INDIA_VIX_TOKEN: "99926009"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
-          SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
-          SMARTAPI_PIN: ${{ secrets.SMARTAPI_PIN }}
-          SMARTAPI_MPIN: ${{ secrets.SMARTAPI_PIN }}
-          SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
+      - name: Ensure logs directory exists
+        shell: pwsh
         run: |
-          python nifty_algo_v2.py
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
 
-      - name: Send EOD Excel & CSV on Telegram
-        if: always()
-        env:
-          TZ: Asia/Kolkata
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          NOW_HM=$(TZ=Asia/Kolkata date +%H%M)
-          if [ "$NOW_HM" -ge "1525" ]; then
-            python nifty_v2_books_and_summary.py --send-excel --send-csv || true
-          else
-            echo "Skipping EOD Excel/CSV before 15:25 IST (current IST: $NOW_HM)"
-          fi
+      - name: Run Nifty Algo V2
+        run: python nifty_algo_v2.py
 
-      - name: Save V2 Books & Quarantine Logs to Repository
-        if: always()
-        env:
-          TZ: Asia/Kolkata
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f orders_book_v2.csv trades_book_v2.csv 2>/dev/null || true
-          git add -f orders_book_v2.csv.quarantine.log trades_book_v2.csv.quarantine.log 2>/dev/null || true
-          if ! git diff --staged --quiet; then
-            git commit -m "Update Nifty V2 P2 paper trade books [skip ci]"
-            git pull --rebase --autostash origin HEAD || true
-            git push origin HEAD || true
-          else
-            echo "No CSV changes to commit."
-          fi
-
-      - name: Upload CSV Books, Excel & Logs Artifact
+      - name: Upload trading books & shadow OI logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nifty-v2-books-and-logs-${{ github.run_id }}
+          name: nifty-v2-logs-${{ github.run_id }}
           path: |
+            logs/oi_shadow_decisions.csv
             orders_book_v2.csv
             trades_book_v2.csv
-            orders_book_v2.csv.quarantine.log
-            trades_book_v2.csv.quarantine.log
-            nifty_v2_report.xlsx
-            *.log
+            nifty_auto_itm_algo_v2.log
           if-no-files-found: ignore
