@@ -56,6 +56,8 @@ jobs:
           } else {
             pip install pandas pyotp pytz requests smartapi-python python-dotenv
           }
+          pip install logzero websocket-client
+          python -c "import logzero, SmartApi; print('DEPS_OK')"
 
       - name: Verify syntax & imports
         shell: pwsh
