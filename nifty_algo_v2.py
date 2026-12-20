@@ -1015,56 +1015,51 @@ def _send_4pm_eod_summary(
     if eod_summary_state.get("4pm_sent") == today_str:
         return
 
-    total_rows = 0
-    open_rows = 0
-    closed_rows = 0
-    csv_rejected_rows = 0
-    csv_pnl = day_pnl
-
+    msg = ""
     try:
-        if os.path.exists(ORDERS_BOOK_FILE):
-            df = _read_orders_safe_for_eod(ORDERS_BOOK_FILE)
-            if not df.empty:
-                dt_col = "date" if "date" in df.columns else ("timestamp" if "timestamp" in df.columns else None)
-                if dt_col == "date":
-                    today_mask = df["date"].astype(str).str.strip() == today_str
-                    df = df.loc[today_mask].copy() if today_mask.any() else df.iloc[0:0].copy()
-                elif dt_col == "timestamp":
-                    ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
-                    today_mask = ts_series.dt.strftime("%Y-%m-%d") == today_str
-                    df = df.loc[today_mask].copy() if today_mask.any() else df.iloc[0:0].copy()
-
-                total_rows = len(df)
-                status_col = "status" if "status" in df.columns else None
-                pnl_col = next((c for c in ("pnl", "realized_pnl") if c in df.columns), None)
-
-                if status_col and not df.empty:
-                    s_series = df[status_col].astype(str)
-                    csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
-                    open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
-                    closed_rows = int(
-                        s_series.str.contains(
-                            "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF",
-                            case=False,
-                            na=False,
-                        ).sum()
-                    )
-                if pnl_col and not df.empty:
-                    parsed_pnl = pd.to_numeric(df[pnl_col], errors="coerce").dropna()
-                    if not parsed_pnl.empty:
-                        csv_pnl = round(float(parsed_pnl.sum()), 2)
+        from nifty_v2_books_and_summary import build_summary
+        msg = build_summary(
+            target_date=today_str,
+            orders_file=ORDERS_BOOK_FILE,
+            trades_file=TRADES_BOOK_FILE,
+            fallback_to_last_active=True,
+        )
     except Exception as exc:
-        logger.warning(f"4PM summary CSV read warning: {exc}")
+        logger.warning(f"4PM build_summary fallback warning: {exc}")
 
-    final_rejected = max(rejected_count, csv_rejected_rows)
+    if not msg:
+        total_rows = 0
+        open_rows = 0
+        closed_rows = 0
+        csv_rejected_rows = 0
+        try:
+            if os.path.exists(ORDERS_BOOK_FILE):
+                df = _read_orders_safe_for_eod(ORDERS_BOOK_FILE)
+                if not df.empty:
+                    total_rows = len(df)
+                    if "status" in df.columns:
+                        s_series = df["status"].astype(str)
+                        csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
+                        open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
+                        closed_rows = int(
+                            s_series.str.contains(
+                                "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF",
+                                case=False,
+                                na=False,
+                            ).sum()
+                        )
+        except Exception as exc:
+            logger.warning(f"4PM summary CSV read warning: {exc}")
 
-    msg = (
-        f"4:00 PM EOD Summary ({today_str})\n"
-        f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
-        f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
-        f"Rejected Orders: {final_rejected}\n"
-        f"Day PnL: Rs {day_pnl:.2f} | Book PnL: Rs {csv_pnl:.2f}"
-    )
+        final_rejected = max(rejected_count, csv_rejected_rows)
+        msg = (
+            f"4:00 PM EOD Summary ({today_str})\n"
+            f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
+            f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
+            f"Rejected Orders: {final_rejected}\n"
+            f"Day PnL: Rs {day_pnl:.2f}"
+        )
+
     send_tg(msg)
     eod_summary_state["4pm_sent"] = today_str
 
