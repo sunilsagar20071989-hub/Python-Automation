@@ -33,7 +33,9 @@ jobs:
       OI_SHADOW_LOG_FILE: "logs/oi_shadow_decisions.csv"
       SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
       SMARTAPI_CLIENT_CODE: ${{ secrets.SMARTAPI_CLIENT_CODE }}
-      SMARTAPI_MPIN: ${{ secrets.SMARTAPI_MPIN }}
+      SMARTAPI_MPIN: ${{ secrets.SMARTAPI_MPIN || secrets.SMARTAPI_PIN || secrets.MPIN }}
+      SMARTAPI_PIN: ${{ secrets.SMARTAPI_PIN || secrets.SMARTAPI_MPIN || secrets.MPIN }}
+      MPIN: ${{ secrets.MPIN || secrets.SMARTAPI_MPIN || secrets.SMARTAPI_PIN }}
       SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
