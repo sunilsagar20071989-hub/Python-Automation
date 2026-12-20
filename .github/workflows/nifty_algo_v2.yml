@@ -64,7 +64,7 @@ jobs:
       - name: Verify syntax & imports
         shell: pwsh
         run: |
-          python -m py_compile nifty_algo_v2.py
+          python -m py_compile nifty_algo_v2.py nifty_v2_books_and_summary.py
           if (Test-Path "nifty_oi_filter.py") { python -m py_compile nifty_oi_filter.py }
           if (Test-Path "p2_guards.py") { python -m py_compile p2_guards.py }
 
