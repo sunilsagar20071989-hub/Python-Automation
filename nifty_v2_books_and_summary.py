@@ -357,11 +357,12 @@ def build_summary(
             if not t_day_df.empty:
                 trades_pnl = round(float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
 
-    if df_day.empty:
-        return (
-            f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
-            f"-----------------------------------\n"
-            f"Paper Trades (Day): 0\n"
-            f"Completed Trades (Day): 0\n"
-            f"Rejected Orders (Day): 0\n"
-            f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades}
+   if df_day.empty:
+                return (
+                    f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+                    f"-----------------------------------\n"
+                    f"Paper Trades (Day): 0\n"
+                    f"Completed Trades (Day): 0\n"
+                    f"Rejected Orders (Day): 0\n"
+                    f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+                )
