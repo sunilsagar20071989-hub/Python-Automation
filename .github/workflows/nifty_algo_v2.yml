@@ -73,7 +73,7 @@ jobs:
             echo "Skipping EOD Excel/CSV before 15:25 IST (current IST: $NOW_HM)"
           fi
 
-      - name: Save V2 Books to Repository
+      - name: Save V2 Books & Quarantine Logs to Repository
         if: always()
         env:
           TZ: Asia/Kolkata
@@ -81,10 +81,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -f orders_book_v2.csv trades_book_v2.csv 2>/dev/null || true
+          git add -f orders_book_v2.csv.quarantine.log trades_book_v2.csv.quarantine.log 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git commit -m "Update Nifty V2 P2 paper trade books [skip ci]"
-            git pull --rebase --autostash || true
-            git push || true
+            git pull --rebase --autostash origin HEAD || true
+            git push origin HEAD || true
           else
             echo "No CSV changes to commit."
           fi
@@ -97,6 +98,8 @@ jobs:
           path: |
             orders_book_v2.csv
             trades_book_v2.csv
+            orders_book_v2.csv.quarantine.log
+            trades_book_v2.csv.quarantine.log
             nifty_v2_report.xlsx
             *.log
           if-no-files-found: ignore
