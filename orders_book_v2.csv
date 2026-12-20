@@ -1,3 +1,4 @@
+import argparse
 import csv
 import os
 from datetime import datetime
@@ -8,6 +9,7 @@ import requests
 IST = ZoneInfo("Asia/Kolkata")
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
+EXCEL_REPORT_FILE = "nifty_v2_report.xlsx"
 
 ORDERS_BOOK_COLUMNS = [
     "timestamp",
@@ -59,15 +61,31 @@ def send_telegram(msg: str) -> bool:
         return False
 
 
+def send_telegram_document(file_path: str, caption: str = "") -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id or not os.path.exists(file_path):
+        return False
+    try:
+        with open(file_path, "rb") as fh:
+            r = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": chat_id, "caption": caption[:1000]},
+                files={"document": (os.path.basename(file_path), fh)},
+                timeout=20,
+            )
+        return r.ok
+    except Exception:
+        return False
+
+
 def init_orders_book(file_path: str = ORDERS_BOOK_FILE) -> str:
     parent_dir = os.path.dirname(file_path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
-
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
-            writer.writeheader()
+            csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS).writeheader()
     return file_path
 
 
@@ -75,11 +93,9 @@ def init_trades_book(file_path: str = TRADES_BOOK_FILE) -> str:
     parent_dir = os.path.dirname(file_path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
-
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
-            writer.writeheader()
+            csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS).writeheader()
     return file_path
 
 
@@ -105,7 +121,6 @@ def append_order_row(
 ) -> dict:
     init_orders_book(file_path)
     ts = (now or datetime.now(IST)).astimezone(IST)
-
     row = {
         "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
         "date": ts.strftime("%Y-%m-%d"),
@@ -119,11 +134,8 @@ def append_order_row(
         "reason": str(reason).strip().replace("\n", " "),
         "notes": str(notes).strip().replace("\n", " "),
     }
-
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
-        writer.writerow(row)
-
+        csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS).writerow(row)
     return row
 
 
@@ -171,7 +183,6 @@ def record_trade_book(
     init_trades_book(file_path)
     ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
     en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
-
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
         "exit_time": ex_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -185,11 +196,8 @@ def record_trade_book(
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
     }
-
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
-        writer.writerow(row)
-
+        csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS).writerow(row)
     return row
 
 
@@ -211,10 +219,9 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
             if not parts:
                 continue
             ts_str = str(parts[0]).strip()
-            dt_parsed = pd.to_datetime(ts_str, errors="coerce")
+            dt_parsed = pd.to_datetime(ts_str, format="mixed", errors="coerce")
             date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
 
-            # 11-col format: timestamp,date,symbol,side,action,price,qty,mode,status,reason,notes
             if len(parts) >= 11:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -229,7 +236,6 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "reason": str(parts[9]).strip(),
                     "notes": ",".join(parts[10:]).strip(),
                 })
-            # Legacy 7-col format: timestamp,symbol,side,action,price,qty,status,<notes with possible unquoted commas>
             elif len(parts) >= 7:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -250,10 +256,7 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     return pd.DataFrame(raw_rows, columns=ORDERS_BOOK_COLUMNS)
 
 
-def load_orders_book(
-    target_date: str | None = None,
-    file_path: str = ORDERS_BOOK_FILE,
-) -> pd.DataFrame:
+def load_orders_book(target_date: str | None = None, file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     init_orders_book(file_path)
     df = _read_orders_normalized(file_path)
     if df.empty:
@@ -264,7 +267,6 @@ def load_orders_book(
 
 
 def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, list[str]]:
-    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (jaise 14-Dec ke 2 trades = -919.75)."""
     if df_day is None or df_day.empty:
         return 0.0, 0, []
 
@@ -290,12 +292,18 @@ def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, l
         elif "EXIT" in action or "SELL" in action:
             queue = open_positions.get(key)
             if queue:
-                leg = queue.pop(0)
-                m_qty = min(leg["qty"], qty)
-                pnl = round((price - leg["price"]) * m_qty, 2)
-                total_pnl = round(total_pnl + pnl, 2)
-                closed_trades += 1
-                details.append(f"{sym} ({side}): {leg['price']:.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
+                rem_qty = qty
+                while queue and rem_qty > 0:
+                    leg = queue[0]
+                    m_qty = min(int(leg["qty"]), rem_qty)
+                    pnl = round((price - float(leg["price"])) * m_qty, 2)
+                    total_pnl = round(total_pnl + pnl, 2)
+                    closed_trades += 1
+                    details.append(f"{sym} ({side}): {float(leg['price']):.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
+                    leg["qty"] = int(leg["qty"]) - m_qty
+                    rem_qty -= m_qty
+                    if leg["qty"] <= 0:
+                        queue.pop(0)
 
     return total_pnl, closed_trades, details
 
@@ -304,69 +312,64 @@ def build_summary(
     target_date: str | None = None,
     orders_file: str = ORDERS_BOOK_FILE,
     trades_file: str = TRADES_BOOK_FILE,
+    fallback_to_last_active: bool = True,
 ) -> str:
-    day_str = target_date or datetime.now(IST).strftime("%Y-%m-%d")
-    df_day = load_orders_book(target_date=day_str, file_path=orders_file)
+    now_ist = datetime.now(IST)
+    requested_day = target_date or now_ist.strftime("%Y-%m-%d")
+    df_all_orders = load_orders_book(target_date=None, file_path=orders_file)
 
-    if df_day.empty:
-        return f"Nifty V2 Summary ({day_str}): Koi order/trade record nahi mila."
+    effective_day = requested_day
+    df_day = load_orders_book(target_date=requested_day, file_path=orders_file)
+    showing_fallback = False
 
-    status_s = df_day["status"].astype(str).str.upper()
-    action_s = df_day["action"].astype(str).str.upper()
-
-    exec_buys = int(((action_s == "BUY") & (~status_s.str.contains("REJECT"))).sum())
-    exec_exits = int((action_s.str.contains("EXIT|SELL") & (~status_s.str.contains("REJECT"))).sum())
-    rejected_cnt = int(status_s.str.contains("REJECT").sum())
-
-    trades_pnl = 0.0
+    t_df = pd.DataFrame()
     if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
         try:
             t_df = pd.read_csv(trades_file)
-            if not t_df.empty and "pnl" in t_df.columns:
-                if "exit_time" in t_df.columns:
-                    t_dt = pd.to_datetime(t_df["exit_time"], errors="coerce")
-                    t_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == day_str]
-                if not t_df.empty:
-                    trades_pnl = round(float(pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
         except Exception:
-            trades_pnl = 0.0
+            t_df = pd.DataFrame()
 
-    orders_pnl, paired_cnt, trade_lines = compute_session_pnl_from_orders(df_day)
-    final_pnl = trades_pnl if abs(trades_pnl) > 0 or paired_cnt == 0 else orders_pnl
-    if paired_cnt > 0 and abs(orders_pnl - trades_pnl) > 0.01 and trades_pnl == 0.0:
-        final_pnl = orders_pnl
+    if df_day.empty and fallback_to_last_active:
+        valid_dates: list[str] = []
+        if not df_all_orders.empty and "date" in df_all_orders.columns:
+            valid_dates.extend(
+                d for d in df_all_orders["date"].dropna().astype(str).str.strip() if d
+            )
+        if not t_df.empty and "exit_time" in t_df.columns:
+            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
+            valid_dates.extend(t_dt.dropna().dt.strftime("%Y-%m-%d").tolist())
+        valid_dates = sorted(set(valid_dates))
+        if valid_dates:
+            effective_day = valid_dates[-1]
+            df_day = load_orders_book(target_date=effective_day, file_path=orders_file)
+            showing_fallback = True
 
-    lines = [
-        f"Nifty V2 Summary ({day_str})",
-        f"Executed Buys: {exec_buys} | Exits: {exec_exits} | Paired Trades: {paired_cnt} | Rejected: {rejected_cnt}",
-        f"Realized PnL: Rs {final_pnl:+.2f}",
-    ]
-    lines.extend(trade_lines)
-    return "\n".join(lines)
+    all_time_trades = 0
+    all_time_pnl = 0.0
+    trades_day_pnl = 0.0
 
+    if not t_df.empty and "pnl" in t_df.columns:
+        pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
+        all_time_trades = int(len(t_df))
+        all_time_pnl = round(float(pnl_num.sum()), 2)
+        if "exit_time" in t_df.columns:
+            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
+            t_day_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == effective_day]
+            if not t_day_df.empty:
+                trades_day_pnl = round(
+                    float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()),
+                    2,
+                )
 
-if __name__ == "__main__":
-    init_books()
-    print(build_summary())
-2026-12-15 10:36:03,2026-12-15,NIFTY15DEC2626000PE,PE,BUY,181.35,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] PE Signal | GAP_UP near PrevClose & 21EMA | 15m:BEARISH | 9/21 BearPullback | RSI:43.6 | ROC:-0.19 | VIX:15.00 | PCR/OI:Fallback_OK | Req:11788, Avail:0"
-2026-12-15 10:39:09,2026-12-15,NIFTY15DEC2626000PE,PE,SELL_EXIT,162.3,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (162.30 <= 167.75) | PnL:-1238.25
-2026-12-15 11:30:27,2026-12-15,NIFTY15DEC2625750CE,CE,BUY,154.5,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:55.2 | ROC:+0.17 | VIX:15.00 | PCR/OI:Fallback_OK | Req:10042, Avail:0"
-2026-12-15 11:39:07,2026-12-15,NIFTY15DEC2625750CE,CE,SELL_EXIT,154.15,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] Breakeven SL Hit (154.15 <= 155.27) | PnL:-22.75
-2026-12-15 12:20:16,2026-12-15,NIFTY15DEC2625750CE,CE,BUY,164.1,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:58.5 | ROC:+0.03 | VIX:15.00 | PCR/OI:Fallback_OK | Req:10666, Avail:0"
-2026-12-15 12:27:08,2026-12-15,NIFTY15DEC2625750CE,CE,SELL_EXIT,197.95,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] Target Hit (197.95 >= 190.36) | PnL:2200.25
-2026-12-15 12:41:11,2026-12-15,NIFTY15DEC2625800CE,CE,BUY,145.5,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:62.9 | ROC:+0.23 | VIX:15.00 | PCR/OI:Fallback_OK | Req:9458, Avail:0"
-2026-12-15 12:41:48,2026-12-15,NIFTY15DEC2625800CE,CE,SELL_EXIT,129.35,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (129.35 <= 134.59) | PnL:-1049.75
-2026-12-16 10:00:11,2026-12-16,NIFTY22DEC2625900PE,PE,BUY,249.55,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 BearPullback | RSI:28.1 | ROC:-0.57 | VIX:15.00 | PCR/OI:Fallback_OK | Req:16221, Avail:0"
-2026-12-16 10:03:16,2026-12-16,NIFTY22DEC2625900PE,PE,SELL_EXIT,232.2,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (232.20 <= 234.17) | PnL:-1127.75
-2026-12-16 10:15:20,2026-12-16,NIFTY22DEC2625900PE,PE,BUY,251.6,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] PE Signal | GAP_DOWN near 21EMA | 15m:BEARISH | 9/21 BearPullback | RSI:30.6 | ROC:-0.25 | VIX:15.00 | PCR/OI:Fallback_OK | Req:16354, Avail:0"
-2026-12-16 10:17:31,2026-12-16,NIFTY22DEC2625900PE,PE,SELL_EXIT,233.25,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (233.25 <= 236.22) | PnL:-1192.75
-2026-12-17 14:31:40,2026-12-17,NIFTY22DEC2625500CE,CE,BUY,255.8,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_DOWN near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:61.0 | ROC:+0.16 | VIX:15.00 | PCR/OI:Fallback_OK | Req:16627, Avail:0"
-2026-12-17 14:56:35,2026-12-17,NIFTY22DEC2625500CE,CE,SELL_EXIT,239.75,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (239.75 <= 240.42) | PnL:-1043.25
-2026-12-18 09:45:54,2026-12-18,NIFTY22DEC2625700PE,PE,BUY,205.9,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] PE Signal | GAP_UP near PrevClose & 21EMA | 15m:BEARISH | 9/21 BearPullback | RSI:36.5 | ROC:-0.32 | VIX:15.00 | PCR/OI:Fallback_OK | Req:13384, Avail:0"
-2026-12-18 09:47:15,2026-12-18,NIFTY22DEC2625700PE,PE,SELL_EXIT,189.2,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (189.20 <= 190.52) | PnL:-1085.50
-2026-12-18 10:32:11,2026-12-18,NIFTY22DEC2625500CE,CE,BUY,241.2,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:55.2 | ROC:+0.36 | VIX:15.00 | PCR/OI:Fallback_OK | Req:15678, Avail:0"
-2026-12-18 10:41:34,2026-12-18,NIFTY22DEC2625500CE,CE,SELL_EXIT,262.15,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] Profit Lock Hit (262.15 <= 264.28) | PnL:1361.75
-2026-12-18 10:55:53,2026-12-18,NIFTY22DEC2625550CE,CE,BUY,240.05,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:62.5 | ROC:+0.18 | VIX:15.00 | PCR/OI:Fallback_OK | Req:15603, Avail:0"
-2026-12-18 11:05:18,2026-12-18,NIFTY22DEC2625550CE,CE,SELL_EXIT,281.3,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] Target Hit (281.30 >= 278.51) | PnL:2681.25
-2026-12-18 11:18:22,2026-12-18,NIFTY22DEC2625600CE,CE,BUY,231.3,65,PAPER,PAPER_EXECUTED_NO_FUNDS,,"[PAPER] CE Signal | GAP_UP near PrevClose & 21EMA | 15m:BULLISH | 9/21 BullPullback | RSI:69.4 | ROC:+0.42 | VIX:15.00 | PCR/OI:Fallback_OK | Req:15034, Avail:0"
-2026-12-18 11:35:54,2026-12-18,NIFTY22DEC2625600CE,CE,SELL_EXIT,215.85,65,PAPER,RECORDED_PAPER_EXECUTED_NO_FUNDS,,[PAPER] SL Hit (215.85 <= 215.92) | PnL:-1004.25
+    if df_day.empty:
+        return (
+            f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+            f"-----------------------------------\n"
+            f"Paper Trades (Day): 0\n"
+            f"Completed Trades (Day): 0\n"
+            f"Rejected Orders (Day): 0\n"
+            f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+        )
+
+    status_s = df_day["status"].astype(str).str.upper()
+    action_s = df
