@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import atexit
+import csv
 import html
 import logging
 import math
@@ -219,7 +220,14 @@ except Exception as _v2_mod_err:
             "status": status,
             "notes": str(notes).replace("\n", " ").replace(",", ";"),
         }
-        pd.DataFrame([row]).to_csv(ORDERS_BOOK_FILE, mode="a", header=not exists, index=False)
+        pd.DataFrame([row]).to_csv(
+            ORDERS_BOOK_FILE,
+            mode="a",
+            header=not exists,
+            index=False,
+            quoting=csv.QUOTE_MINIMAL,
+            lineterminator="\n",
+        )
 
     def record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag):
         exists = os.path.exists(TRADES_BOOK_FILE)
@@ -235,7 +243,14 @@ except Exception as _v2_mod_err:
             "exit_reason": str(exit_reason).replace("\n", " ").replace(",", ";"),
             "mode": mode_tag,
         }
-        pd.DataFrame([row]).to_csv(TRADES_BOOK_FILE, mode="a", header=not exists, index=False)
+        pd.DataFrame([row]).to_csv(
+            TRADES_BOOK_FILE,
+            mode="a",
+            header=not exists,
+            index=False,
+            quoting=csv.QUOTE_MINIMAL,
+            lineterminator="\n",
+        )
 
 
 def log_v2_order(now_ist: datetime, symbol: str, side: str, action: str, price: float, qty: int, status: str, notes: str = ""):
@@ -508,7 +523,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["itm_depth_pts"] = round(itm_depth, 1)
     row["is_itm"] = True
     row["target_delta"] = TARGET_DELTA
-    return row  
+    return row
     
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
