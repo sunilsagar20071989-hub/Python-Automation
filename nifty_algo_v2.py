@@ -590,8 +590,9 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["itm_depth_pts"] = round(itm_depth, 1)
     row["is_itm"] = True
     row["target_delta"] = TARGET_DELTA
-    return row  
-    
+    return row
+
+
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
 # =====================================================================
@@ -604,8 +605,8 @@ CHOP_ROC_FLAT_BAND = 0.10
 MIN_BODY_TO_RANGE_RATIO = 0.35
 MAX_OPPOSITE_WICK_RATIO = 0.45
 
-_NO_NEW_ENTRY_HM = globals().get("NO_NEW_ENTRY_TIME", (15, 5))
-_HARD_SQ_OFF_HM = globals().get("HARD_SQUARE_OFF_TIME", (15, 15))
+_NO_NEW_ENTRY_HM = NO_NEW_ENTRY_TIME
+_HARD_SQ_OFF_HM = HARD_SQUARE_OFF_TIME
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -719,7 +720,6 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
     if open_type == "UNKNOWN" or prev_close is None:
         return None, "Prev close / opening data unavailable"
 
-    # 15m chop / tangled EMA guard (14 Dec type range)
     rsi_15m = float(macro_ctx.get("rsi", 50.0))
     roc_15m = float(macro_ctx.get("roc", 0.0))
     spread_pct_15m = float(macro_ctx.get("spread_pct", 999.0))
@@ -758,7 +758,6 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
     if body_ratio < MIN_BODY_TO_RANGE_RATIO:
         return None, f"Weak 5m candle body ({body_ratio:.2f} < {MIN_BODY_TO_RANGE_RATIO:.2f})"
 
-    # No-Trade RSI Neutral Zone (40-60)
     if 40.0 <= rsi_val <= 60.0:
         return None, f"RSI {rsi_val:.1f} in 40-60 NO-TRADE zone"
 
@@ -767,7 +766,6 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
     bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
     is_fresh_cross = bull_cross or bear_cross
 
-    # Block merged/flat EMAs unless fresh crossover has clear spread
     if ema_spread < EMA_MIN_SPREAD_PTS and not is_fresh_cross:
         return None, f"EMA MERGED/FLAT (spread {ema_spread:.1f} < {EMA_MIN_SPREAD_PTS:.1f})"
 
@@ -956,8 +954,9 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
 
     status_tag = "PAPER_EXECUTED" if has_sufficient_funds else "PAPER_EXECUTED_NO_FUNDS"
     log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info}")
-    return True, status_tag 
-    
+    return True, status_tag
+
+
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
@@ -1076,9 +1075,9 @@ def run_algo():
     sent_brief_tags: set[str] = set()
     eod_summary_state: dict[str, str] = {}
 
-    no_new_entry_hm = globals().get("NO_NEW_ENTRY_TIME", (15, 5))
-    hard_sq_off_hm = globals().get("HARD_SQUARE_OFF_TIME", (15, 15))
-    oi_shadow_flag = bool(globals().get("OI_SHADOW_ONLY", True))
+    no_new_entry_hm = NO_NEW_ENTRY_TIME
+    hard_sq_off_hm = HARD_SQUARE_OFF_TIME
+    oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
         f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
