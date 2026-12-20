@@ -48,15 +48,21 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          if exist requirements.txt (pip install -r requirements.txt) else (pip install pandas pyotp pytz requests smartapi-python python-dotenv)
+          if (Test-Path "requirements.txt") {
+            pip install -r requirements.txt
+          } else {
+            pip install pandas pyotp pytz requests smartapi-python python-dotenv
+          }
 
       - name: Verify syntax & imports
+        shell: pwsh
         run: |
           python -m py_compile nifty_algo_v2.py
-          if exist nifty_oi_filter.py python -m py_compile nifty_oi_filter.py
-          if exist p2_guards.py python -m py_compile p2_guards.py
+          if (Test-Path "nifty_oi_filter.py") { python -m py_compile nifty_oi_filter.py }
+          if (Test-Path "p2_guards.py") { python -m py_compile p2_guards.py }
 
       - name: Ensure logs directory exists
         shell: pwsh
