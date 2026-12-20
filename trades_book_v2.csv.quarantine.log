@@ -1,0 +1,124 @@
+trades_line_1: import csv
+trades_line_2: import os
+trades_line_3: from datetime import datetime
+trades_line_4: from zoneinfo import ZoneInfo
+trades_line_6: IST = ZoneInfo("Asia/Kolkata")
+trades_line_8: ORDERS_BOOK_FILE = "orders_book_v2.csv"
+trades_line_9: TRADES_BOOK_FILE = "trades_book_v2.csv"
+trades_line_11: ORDERS_BOOK_COLUMNS = [
+trades_line_12:     "timestamp",
+trades_line_13:     "date",
+trades_line_14:     "symbol",
+trades_line_15:     "side",
+trades_line_16:     "action",
+trades_line_17:     "price",
+trades_line_18:     "qty",
+trades_line_19:     "mode",
+trades_line_20:     "status",
+trades_line_21:     "reason",
+trades_line_22:     "notes",
+trades_line_23: ]
+trades_line_25: TRADES_BOOK_COLUMNS = [
+trades_line_26:     "entry_time",
+trades_line_27:     "exit_time",
+trades_line_28:     "date",
+trades_line_29:     "symbol",
+trades_line_30:     "side",
+trades_line_31:     "qty",
+trades_line_32:     "entry_price",
+trades_line_33:     "exit_price",
+trades_line_34:     "pnl",
+trades_line_35:     "pnl_pct",
+trades_line_36:     "exit_reason",
+trades_line_37:     "mode",
+trades_line_38:     "status",
+trades_line_39:     "notes",
+trades_line_40: ]
+trades_line_43: def _ensure_csv_headers(file_path: str, columns: list[str]) -> None:
+trades_line_44:     parent = os.path.dirname(file_path)
+trades_line_45:     if parent:
+trades_line_46:         os.makedirs(parent, exist_ok=True)
+trades_line_47:     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+trades_line_48:         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
+trades_line_49:             writer = csv.DictWriter(f, fieldnames=columns)
+trades_line_50:             writer.writeheader()
+trades_line_53: def _fmt_dt(dt: datetime | None, now_ist: datetime) -> str:
+trades_line_54:     if dt is None:
+trades_line_55:         return now_ist.strftime("%Y-%m-%d %H:%M:%S")
+trades_line_56:     if dt.tzinfo is None:
+trades_line_57:         dt = dt.replace(tzinfo=IST)
+trades_line_58:     else:
+trades_line_59:         dt = dt.astimezone(IST)
+trades_line_60:     return dt.strftime("%Y-%m-%d %H:%M:%S")
+trades_line_63: def record_order_book(
+trades_line_64:     now: datetime,
+trades_line_65:     symbol: str,
+trades_line_66:     side: str,
+trades_line_67:     action: str,
+trades_line_68:     price: float,
+trades_line_69:     qty: int,
+trades_line_70:     status: str,
+trades_line_71:     notes: str = "",
+trades_line_72:     reason: str = "",
+trades_line_73:     mode: str | None = None,
+trades_line_74:     file_path: str = ORDERS_BOOK_FILE,
+trades_line_75: ) -> None:
+trades_line_76:     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+trades_line_77:     _ensure_csv_headers(file_path, ORDERS_BOOK_COLUMNS)
+trades_line_79:     resolved_mode = (mode or ("PAPER" if globals().get("PAPER_TRADING", True) else "LIVE")).strip().upper()
+trades_line_80:     row = {
+trades_line_81:         "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+trades_line_82:         "date": now_ist.strftime("%Y-%m-%d"),
+trades_line_83:         "symbol": str(symbol).strip(),
+trades_line_84:         "side": str(side).strip().upper(),
+trades_line_85:         "action": str(action).strip().upper(),
+trades_line_86:         "price": round(float(price), 2) if price is not None else 0.0,
+trades_line_87:         "qty": int(qty),
+trades_line_88:         "mode": resolved_mode,
+trades_line_89:         "status": str(status).strip().upper(),
+trades_line_90:         "reason": str(reason).strip(),
+trades_line_91:         "notes": str(notes).strip(),
+trades_line_92:     }
+trades_line_94:     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
+trades_line_95:         writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
+trades_line_96:         writer.writerow(row)
+trades_line_99: def record_trade_book(
+trades_line_100:     entry_time: datetime,
+trades_line_101:     exit_time: datetime,
+trades_line_102:     symbol: str,
+trades_line_103:     side: str,
+trades_line_104:     qty: int,
+trades_line_105:     entry_price: float,
+trades_line_106:     exit_price: float,
+trades_line_107:     pnl: float,
+trades_line_108:     exit_reason: str,
+trades_line_109:     mode_tag: str = "PAPER",
+trades_line_110:     status: str = "CLOSED",
+trades_line_111:     notes: str = "",
+trades_line_112:     file_path: str = TRADES_BOOK_FILE,
+trades_line_113: ) -> None:
+trades_line_114:     exit_ist = exit_time.astimezone(IST) if exit_time.tzinfo else exit_time.replace(tzinfo=IST)
+trades_line_115:     _ensure_csv_headers(file_path, TRADES_BOOK_COLUMNS)
+trades_line_117:     ep = float(entry_price)
+trades_line_118:     xp = float(exit_price)
+trades_line_119:     pnl_pct = ((xp - ep) / ep * 100.0) if ep > 0 else 0.0
+trades_line_120:     clean_mode = str(mode_tag).strip().upper()
+trades_line_122:     row = {
+trades_line_123:         "entry_time": _fmt_dt(entry_time, exit_ist),
+trades_line_124:         "exit_time": _fmt_dt(exit_time, exit_ist),
+trades_line_125:         "date": exit_ist.strftime("%Y-%m-%d"),
+trades_line_126:         "symbol": str(symbol).strip(),
+trades_line_127:         "side": str(side).strip().upper(),
+trades_line_128:         "qty": int(qty),
+trades_line_129:         "entry_price": round(ep, 2),
+trades_line_130:         "exit_price": round(xp, 2),
+trades_line_131:         "pnl": round(float(pnl), 2),
+trades_line_132:         "pnl_pct": round(pnl_pct, 2),
+trades_line_133:         "exit_reason": str(exit_reason).strip(),
+trades_line_134:         "mode": clean_mode,
+trades_line_135:         "status": str(status).strip().upper(),
+trades_line_136:         "notes": str(notes).strip(),
+trades_line_137:     }
+trades_line_139:     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
+trades_line_140:         writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
+trades_line_141:         writer.writerow(row)
