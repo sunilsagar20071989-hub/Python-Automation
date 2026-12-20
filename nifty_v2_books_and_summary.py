@@ -1,4 +1,3 @@
-import argparse
 import csv
 import os
 from datetime import datetime
@@ -9,7 +8,6 @@ import requests
 IST = ZoneInfo("Asia/Kolkata")
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
-EXCEL_REPORT_FILE = "nifty_v2_report.xlsx"
 
 ORDERS_BOOK_COLUMNS = [
     "timestamp",
@@ -61,28 +59,11 @@ def send_telegram(msg: str) -> bool:
         return False
 
 
-def send_telegram_document(file_path: str, caption: str = "") -> bool:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id or not os.path.exists(file_path):
-        return False
-    try:
-        with open(file_path, "rb") as fh:
-            r = requests.post(
-                f"https://api.telegram.org/bot{token}/sendDocument",
-                data={"chat_id": chat_id, "caption": caption[:1000]},
-                files={"document": (os.path.basename(file_path), fh)},
-                timeout=20,
-            )
-        return r.ok
-    except Exception:
-        return False
-
-
 def init_orders_book(file_path: str = ORDERS_BOOK_FILE) -> str:
     parent_dir = os.path.dirname(file_path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
@@ -94,6 +75,7 @@ def init_trades_book(file_path: str = TRADES_BOOK_FILE) -> str:
     parent_dir = os.path.dirname(file_path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
@@ -123,6 +105,7 @@ def append_order_row(
 ) -> dict:
     init_orders_book(file_path)
     ts = (now or datetime.now(IST)).astimezone(IST)
+
     row = {
         "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
         "date": ts.strftime("%Y-%m-%d"),
@@ -136,8 +119,11 @@ def append_order_row(
         "reason": str(reason).strip().replace("\n", " "),
         "notes": str(notes).strip().replace("\n", " "),
     }
+
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS).writerow(row)
+        writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
+        writer.writerow(row)
+
     return row
 
 
@@ -185,6 +171,7 @@ def record_trade_book(
     init_trades_book(file_path)
     ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
     en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
+
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
         "exit_time": ex_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -198,8 +185,11 @@ def record_trade_book(
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
     }
+
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS).writerow(row)
+        writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
+        writer.writerow(row)
+
     return row
 
 
@@ -224,6 +214,7 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
             dt_parsed = pd.to_datetime(ts_str, format="mixed", errors="coerce")
             date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
 
+            # 11-col format: timestamp,date,symbol,side,action,price,qty,mode,status,reason,notes
             if len(parts) >= 11:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -238,6 +229,7 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "reason": str(parts[9]).strip(),
                     "notes": ",".join(parts[10:]).strip(),
                 })
+            # Legacy 7-col format: timestamp,symbol,side,action,price,qty,status,<notes with possible unquoted commas>
             elif len(parts) >= 7:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -258,7 +250,10 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     return pd.DataFrame(raw_rows, columns=ORDERS_BOOK_COLUMNS)
 
 
-def load_orders_book(target_date: str | None = None, file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
+def load_orders_book(
+    target_date: str | None = None,
+    file_path: str = ORDERS_BOOK_FILE,
+) -> pd.DataFrame:
     init_orders_book(file_path)
     df = _read_orders_normalized(file_path)
     if df.empty:
@@ -269,6 +264,7 @@ def load_orders_book(target_date: str | None = None, file_path: str = ORDERS_BOO
 
 
 def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, list[str]]:
+    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (partial fills supported)."""
     if df_day is None or df_day.empty:
         return 0.0, 0, []
 
@@ -331,6 +327,7 @@ def build_summary(
         except Exception:
             t_df = pd.DataFrame()
 
+    # Fallback to last active trading day on weekends/holidays
     if df_day.empty and fallback_to_last_active:
         valid_dates: list[str] = []
         if not df_all_orders.empty and "date" in df_all_orders.columns:
@@ -348,7 +345,7 @@ def build_summary(
 
     all_time_trades = 0
     all_time_pnl = 0.0
-    trades_day_pnl = 0.0
+    trades_pnl = 0.0
 
     if not t_df.empty and "pnl" in t_df.columns:
         pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
@@ -356,4 +353,15 @@ def build_summary(
         all_time_pnl = round(float(pnl_num.sum()), 2)
         if "exit_time" in t_df.columns:
             t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
-            t_day
+            t_day_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == effective_day]
+            if not t_day_df.empty:
+                trades_pnl = round(float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
+
+    if df_day.empty:
+        return (
+            f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+            f"-----------------------------------\n"
+            f"Paper Trades (Day): 0\n"
+            f"Completed Trades (Day): 0\n"
+            f"Rejected Orders (Day): 0\n"
+            f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades}
