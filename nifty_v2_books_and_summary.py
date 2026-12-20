@@ -314,84 +314,46 @@ def build_summary(
     target_date: str | None = None,
     orders_file: str = ORDERS_BOOK_FILE,
     trades_file: str = TRADES_BOOK_FILE,
+    fallback_to_last_active: bool = True,
 ) -> str:
-    day_str = target_date or datetime.now(IST).strftime("%Y-%m-%d")
-    df_day = load_orders_book(target_date=day_str, file_path=orders_file)
-    if df_day.empty:
-        return f"Nifty V2 Summary ({day_str}): Koi order/trade record nahi mila."
+    now_ist = datetime.now(IST)
+    requested_day = target_date or now_ist.strftime("%Y-%m-%d")
+    df_all_orders = load_orders_book(target_date=None, file_path=orders_file)
 
-    status_s = df_day["status"].astype(str).str.upper()
-    action_s = df_day["action"].astype(str).str.upper()
+    effective_day = requested_day
+    df_day = load_orders_book(target_date=requested_day, file_path=orders_file)
+    showing_fallback = False
 
-    exec_buys = int(((action_s == "BUY") & (~status_s.str.contains("REJECT"))).sum())
-    exec_exits = int((action_s.str.contains("EXIT|SELL") & (~status_s.str.contains("REJECT"))).sum())
-    rejected_cnt = int(status_s.str.contains("REJECT").sum())
-
-    trades_pnl = 0.0
+    t_df = pd.DataFrame()
     if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
         try:
             t_df = pd.read_csv(trades_file)
-            if not t_df.empty and "pnl" in t_df.columns and "exit_time" in t_df.columns:
-                t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
-                t_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == day_str]
-                if not t_df.empty:
-                    trades_pnl = round(float(pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
         except Exception:
-            trades_pnl = 0.0
+            t_df = pd.DataFrame()
 
-    orders_pnl, paired_cnt, trade_lines = compute_session_pnl_from_orders(df_day)
-    final_pnl = trades_pnl if abs(trades_pnl) > 0 or paired_cnt == 0 else orders_pnl
+    if df_day.empty and fallback_to_last_active:
+        valid_dates: list[str] = []
+        if not df_all_orders.empty and "date" in df_all_orders.columns:
+            valid_dates.extend(
+                d for d in df_all_orders["date"].dropna().astype(str).str.strip() if d
+            )
+        if not t_df.empty and "exit_time" in t_df.columns:
+            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
+            valid_dates.extend(t_dt.dropna().dt.strftime("%Y-%m-%d").tolist())
+        valid_dates = sorted(set(valid_dates))
+        if valid_dates:
+            effective_day = valid_dates[-1]
+            df_day = load_orders_book(target_date=effective_day, file_path=orders_file)
+            showing_fallback = True
 
-    lines = [
-        f"Nifty V2 Summary ({day_str})",
-        f"Executed Buys: {exec_buys} | Exits: {exec_exits} | Paired Trades: {paired_cnt} | Rejected: {rejected_cnt}",
-        f"Realized PnL: Rs {final_pnl:+.2f}",
-    ]
-    lines.extend(trade_lines)
-    return "\n".join(lines)
+    all_time_trades = 0
+    all_time_pnl = 0.0
+    trades_day_pnl = 0.0
 
-
-def export_excel_report(
-    orders_file: str = ORDERS_BOOK_FILE,
-    trades_file: str = TRADES_BOOK_FILE,
-    out_file: str = EXCEL_REPORT_FILE,
-) -> str:
-    orders_df = _read_orders_normalized(orders_file)
-    trades_df = (
-        pd.read_csv(trades_file)
-        if (os.path.exists(trades_file) and os.path.getsize(trades_file) > 0)
-        else pd.DataFrame(columns=TRADES_BOOK_COLUMNS)
-    )
-    with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
-        orders_df.to_excel(writer, sheet_name="Orders", index=False)
-        trades_df.to_excel(writer, sheet_name="Trades", index=False)
-    return out_file
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Nifty V2 Books & Summary CLI")
-    parser.add_argument("--init", action="store_true", help="Initialize CSV books")
-    parser.add_argument("--date", type=str, default=None, help="Target date YYYY-MM-DD")
-    parser.add_argument("--send-excel", action="store_true", help="Export and send Excel report to Telegram")
-    parser.add_argument("--send-csv", action="store_true", help="Send CSV books to Telegram")
-    args = parser.parse_args()
-
-    init_books()
-    if args.init and not (args.send_excel or args.send_csv):
-        print("V2 CSV books initialized.")
-        return
-
-    summary = build_summary(target_date=args.date)
-    print(summary)
-
-    if args.send_excel:
-        xlsx_path = export_excel_report()
-        send_telegram_document(xlsx_path, caption=summary)
-    if args.send_csv:
-        for path in (ORDERS_BOOK_FILE, TRADES_BOOK_FILE):
-            if os.path.exists(path):
-                send_telegram_document(path, caption=f"Nifty V2 {path}")
-
-
-if __name__ == "__main__":
-    main()
+    if not t_df.empty and "pnl" in t_df.columns:
+        pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
+        all_time_trades = int(len(t_df))
+        all_time_pnl = round(float(pnl_num.sum()), 2)
+        if "exit_time" in t_df.columns:
+            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
+            t_day
