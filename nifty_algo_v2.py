@@ -800,6 +800,48 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
+def _read_orders_safe_for_eod(file_path: str) -> pd.DataFrame:
+    reader_fn = globals().get("_safe_read_orders_csv")
+    if callable(reader_fn):
+        return reader_fn(file_path)
+
+    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+        return pd.DataFrame(columns=["timestamp", "status", "pnl"])
+
+    rows: list[dict] = []
+    bad_rows: list[str] = []
+    with open(file_path, mode="r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.reader(f)
+        for idx, parts in enumerate(reader, start=1):
+            if not parts or all(str(x).strip() == "" for x in parts):
+                continue
+            if idx == 1 and str(parts[0]).strip().lower() in ("timestamp", "entry_time"):
+                continue
+            if len(parts) >= 11:
+                rows.append({
+                    "timestamp": str(parts[0]).strip(),
+                    "status": str(parts[8]).strip().upper(),
+                    "pnl": None,
+                })
+            elif len(parts) >= 7:
+                rows.append({
+                    "timestamp": str(parts[0]).strip(),
+                    "status": str(parts[6]).strip().upper(),
+                    "pnl": None,
+                })
+            else:
+                bad_rows.append(f"eod_line_{idx}: {','.join(parts)}")
+
+    if bad_rows:
+        try:
+            with open(f"{file_path}.quarantine.log", mode="a", encoding="utf-8") as qf:
+                qf.write("\n".join(bad_rows) + "\n")
+        except Exception:
+            pass
+
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["timestamp", "status", "pnl"])
+
+
 def _send_4pm_eod_summary(
     now: datetime,
     eod_summary_state: dict[str, str],
@@ -821,9 +863,13 @@ def _send_4pm_eod_summary(
 
     try:
         if os.path.exists(ORDERS_BOOK_FILE):
-            df = pd.read_csv(ORDERS_BOOK_FILE, on_bad_lines="warn", engine="python")
+            df = _read_orders_safe_for_eod(ORDERS_BOOK_FILE)
             if not df.empty:
-                if "timestamp" in df.columns:
+                dt_col = "date" if "date" in df.columns else ("timestamp" if "timestamp" in df.columns else None)
+                if dt_col == "date":
+                    today_mask = df["date"].astype(str).str.strip() == today_str
+                    df = df.loc[today_mask].copy() if today_mask.any() else df.iloc[0:0].copy()
+                elif dt_col == "timestamp":
                     ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
                     today_mask = ts_series.dt.strftime("%Y-%m-%d") == today_str
                     df = df.loc[today_mask].copy() if today_mask.any() else df.iloc[0:0].copy()
@@ -870,16 +916,17 @@ def run_algo():
     eod_summary_state: dict[str, str] = {}
 
     risk_line = (
-        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
+        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
         if USE_FIXED_INR_TARGETS
-        else f"SL: {SL_PCT*100:.1f}% | Target: {TARGET_PCT*100:.2f}% | BE: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+        else f"SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
     send_tg(
-        f"Nifty Auto ITM Algo V2 (P2 Locked) Started\n"
+        f"Nifty Auto ITM Algo V2 Started\n"
         f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {qty} | NoFundShow: {LOG_TRADE_EVEN_WITHOUT_FUNDS}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
-        f"{risk_line} | RSI: <{RSI_PE_MAX:.0f} PE / >{RSI_CE_MIN:.0f} CE | OC Reject: {REJECT_ON_OC_FALLBACK}"
+        f"{risk_line}"
     )
 
     client: SmartConnect | None = None
