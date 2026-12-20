@@ -1369,5 +1369,4 @@ def run_algo():
 
 
 if __name__ == "__main__":
-   run_algo() 
     run_algo()
