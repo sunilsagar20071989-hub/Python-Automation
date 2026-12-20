@@ -214,7 +214,6 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
             dt_parsed = pd.to_datetime(ts_str, format="mixed", errors="coerce")
             date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
 
-            # 11-col format: timestamp,date,symbol,side,action,price,qty,mode,status,reason,notes
             if len(parts) >= 11:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -229,7 +228,6 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "reason": str(parts[9]).strip(),
                     "notes": ",".join(parts[10:]).strip(),
                 })
-            # Legacy 7-col format: timestamp,symbol,side,action,price,qty,status,<notes with possible unquoted commas>
             elif len(parts) >= 7:
                 raw_rows.append({
                     "timestamp": ts_str,
@@ -327,7 +325,6 @@ def build_summary(
         except Exception:
             t_df = pd.DataFrame()
 
-    # Fallback to last active trading day on weekends/holidays
     if df_day.empty and fallback_to_last_active:
         valid_dates: list[str] = []
         if not df_all_orders.empty and "date" in df_all_orders.columns:
@@ -346,6 +343,7 @@ def build_summary(
     all_time_trades = 0
     all_time_pnl = 0.0
     trades_pnl = 0.0
+    has_day_trades_file_rows = False
 
     if not t_df.empty and "pnl" in t_df.columns:
         pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
@@ -355,14 +353,37 @@ def build_summary(
             t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
             t_day_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == effective_day]
             if not t_day_df.empty:
+                has_day_trades_file_rows = True
                 trades_pnl = round(float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
 
-   if df_day.empty:
-                return (
-                    f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
-                    f"-----------------------------------\n"
-                    f"Paper Trades (Day): 0\n"
-                    f"Completed Trades (Day): 0\n"
-                    f"Rejected Orders (Day): 0\n"
-                    f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
-                )
+    if df_day.empty:
+        day_label = f"{requested_day} (No Data)"
+        return (
+            f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+            f"-----------------------------------\n"
+            f"Paper Trades (Day): 0\n"
+            f"Completed Trades (Day): 0\n"
+            f"Rejected Orders (Day): 0\n"
+            f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+        )
+
+    status_series = df_day["status"].astype(str).str.upper()
+    action_series = df_day["action"].astype(str).str.upper()
+
+    rejected_day = int(status_series.str.contains("REJECT", na=False).sum())
+    paper_trades_day = int(action_series.eq("BUY").sum())
+    completed_trades_day = int(action_series.str.contains("EXIT|SELL", na=False).sum())
+
+    fifo_pnl, fifo_closed, _ = compute_session_pnl_from_orders(df_day)
+    day_pnl = trades_pnl if has_day_trades_file_rows else fifo_pnl
+    completed_trades_day = max(completed_trades_day, fifo_closed)
+
+    day_label = f"{effective_day} (Last Active)" if showing_fallback else effective_day
+    return (
+        f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+        f"-----------------------------------\n"
+        f"Paper Trades (Day): {paper_trades_day}\n"
+        f"Completed Trades (Day): {completed_trades_day}\n"
+        f"Rejected Orders (Day): {rejected_day}\n"
+        f"Day PnL: Rs {day_pnl:+.2f} | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+    )
