@@ -592,7 +592,6 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["target_delta"] = TARGET_DELTA
     return row
 
-
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
 # =====================================================================
@@ -917,6 +916,7 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
     req_margin = entry_prem * qty
     avail_margin = get_available_margin(client)
     has_sufficient_funds = True if avail_margin < 0 else (avail_margin >= req_margin)
+    margin_note = "" if has_sufficient_funds else f"LOW_MARGIN_WARN(avail={avail_margin:.2f},req={req_margin:.2f})"
 
     if not PAPER_TRADING:
         order_payload = {
@@ -939,23 +939,22 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
             is_rejected = (isinstance(resp, dict) and not resp.get("status", True)) or any(
                 k in resp_str for k in ("reject", "insufficient", "margin", "fund")
             )
-            if is_rejected or not has_sufficient_funds:
-                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {resp}")
+            if is_rejected:
+                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note} | {resp}")
                 return False, "REJECTED_INSUFFICIENT_FUNDS"
-            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "EXECUTED_LIVE", f"{reason} | {oi_info}")
+            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "EXECUTED_LIVE", f"{reason} | {oi_info} | {margin_note}".strip(" |"))
             return True, "EXECUTED_LIVE"
         except Exception as exc:
-            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{exc}")
+            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{exc} | {margin_note}")
             return False, "REJECTED_INSUFFICIENT_FUNDS"
 
     if not has_sufficient_funds and not LOG_TRADE_EVEN_WITHOUT_FUNDS:
-        log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", reason)
+        log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note}")
         return False, "REJECTED_INSUFFICIENT_FUNDS"
 
     status_tag = "PAPER_EXECUTED" if has_sufficient_funds else "PAPER_EXECUTED_NO_FUNDS"
-    log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info}")
+    log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info} | {margin_note}".strip(" |"))
     return True, status_tag
-
 
 # =====================================================================
 # 6. MAIN ALGO LOOP
@@ -1018,12 +1017,14 @@ def _send_4pm_eod_summary(
     msg = ""
     try:
         from nifty_v2_books_and_summary import build_summary
-        msg = build_summary(
+        built = build_summary(
             target_date=today_str,
             orders_file=ORDERS_BOOK_FILE,
             trades_file=TRADES_BOOK_FILE,
             fallback_to_last_active=True,
         )
+        if isinstance(built, str) and built.strip():
+            msg = built.strip()
     except Exception as exc:
         logger.warning(f"4PM build_summary fallback warning: {exc}")
 
@@ -1057,7 +1058,7 @@ def _send_4pm_eod_summary(
             f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
             f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
             f"Rejected Orders: {final_rejected}\n"
-            f"Day PnL: Rs {day_pnl:.2f}"
+            f"Session Day PnL: Rs {day_pnl:+.2f}"
         )
 
     send_tg(msg)
@@ -1368,4 +1369,5 @@ def run_algo():
 
 
 if __name__ == "__main__":
+   run_algo() 
     run_algo()
