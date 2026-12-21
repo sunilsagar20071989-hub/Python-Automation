@@ -1,11 +1,15 @@
+import hashlib
+import json
 import os
 import sys
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
 IST = ZoneInfo("Asia/Kolkata")
+DEDUP_STATE_FILE = ".eod_cli_dedup.json"
 
 
 def _find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -20,28 +24,68 @@ def _find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-def _filter_today(df: pd.DataFrame, date_str: str) -> pd.DataFrame:
+def _filter_by_date(df: pd.DataFrame, date_str: str) -> pd.DataFrame:
     if df.empty:
         return df
-    dt_col = _find_col(df, ["timestamp", "time", "date", "entry_time", "exit_time", "created_at"])
+
+    # Prefer explicit `date` column first (matches 14-col trades_book_v2.csv)
+    if "date" in df.columns:
+        exact = df[df["date"].astype(str).str.strip() == date_str]
+        return exact.copy()
+
+    dt_col = _find_col(df, ["exit_time", "timestamp", "entry_time", "time", "created_at"])
     if not dt_col:
-        return df
-    parsed = pd.to_datetime(df[dt_col], errors="coerce")
-    matched = df[parsed.dt.strftime("%Y-%m-%d") == date_str]
-    return matched if not matched.empty else df
+        return df.iloc[0:0].copy()
+
+    parsed = pd.to_datetime(df[dt_col], format="mixed", errors="coerce")
+    return df[parsed.dt.strftime("%Y-%m-%d") == date_str].copy()
 
 
-def send_telegram(text: str) -> bool:
+def _load_dedup() -> dict:
+    if not os.path.exists(DEDUP_STATE_FILE):
+        return {}
+    try:
+        with open(DEDUP_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_dedup(data: dict) -> None:
+    try:
+        with open(DEDUP_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def send_telegram(text: str, dedup_window_sec: int = 120) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         print("[INFO] TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID set nahi hai; sirf console print kiya gaya.")
         return False
+
+    clean_text = text[:3800]
+    msg_hash = hashlib.sha256(f"{chat_id}:{clean_text}".encode("utf-8")).hexdigest()[:16]
+    now_ts = time.time()
+
+    state = _load_dedup()
+    last_ts = float(state.get(msg_hash, 0.0) or 0.0)
+    if dedup_window_sec > 0 and (now_ts - last_ts) < dedup_window_sec:
+        print("[TG_SKIP] Duplicate message suppressed within dedup window.")
+        return True
+
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        resp = requests.post(url, data={"chat_id": chat_id, "text": text}, timeout=15)
+        resp = requests.post(url, data={"chat_id": chat_id, "text": clean_text}, timeout=15)
         ok = resp.status_code == 200
         print(f"[TG_STATUS] HTTP {resp.status_code} | ok={ok}")
+        if ok:
+            pruned = {k: v for k, v in state.items() if (now_ts - float(v or 0.0)) < 86400}
+            pruned[msg_hash] = now_ts
+            _save_dedup(pruned)
         return ok
     except Exception as exc:
         print(f"[TG_ERROR] {exc}")
@@ -61,14 +105,14 @@ def build_summary(
 
     if os.path.exists(orders_csv):
         try:
-            orders_df = _filter_today(pd.read_csv(orders_csv), date_str)
+            orders_df = _filter_by_date(pd.read_csv(orders_csv), date_str)
         except Exception as exc:
             orders_df = pd.DataFrame()
             print(f"[WARN] {orders_csv} padhne mein error: {exc}")
 
     if os.path.exists(trades_csv):
         try:
-            trades_df = _filter_today(pd.read_csv(trades_csv), date_str)
+            trades_df = _filter_by_date(pd.read_csv(trades_csv), date_str)
         except Exception as exc:
             trades_df = pd.DataFrame()
             print(f"[WARN] {trades_csv} padhne mein error: {exc}")
@@ -90,7 +134,7 @@ def build_summary(
     total_pnl = 0.0
 
     if not trades_df.empty:
-        mode_col = _find_col(trades_df, ["mode", "mode_tag", "trade_type", "status", "book_type"])
+        mode_col = _find_col(trades_df, ["mode", "mode_tag", "trade_type", "book_type"])
         pnl_col = _find_col(trades_df, ["pnl", "realized_pnl", "net_pnl", "profit_loss"])
 
         if mode_col:
@@ -131,8 +175,9 @@ def build_summary(
     if reject_reasons:
         reason_text = "\nReject Reasons:\n" + "\n".join(f"  - {k}: {v}" for k, v in reject_reasons.items())
 
+    no_data_tag = " (No Data)" if (orders_df.empty and trades_df.empty) else ""
     summary = (
-        f"EOD Summary ({date_str}) | Generated {now_ist.strftime('%H:%M IST')}\n"
+        f"EOD Summary ({date_str}{no_data_tag}) | Generated {now_ist.strftime('%H:%M IST')}\n"
         f"----------------------------------------\n"
         f"Paper Trades: {paper_trades_count}\n"
         f"Completed Trades: {completed_trades_count}\n"
