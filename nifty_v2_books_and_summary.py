@@ -1,4 +1,5 @@
 import csv
+import math
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -37,6 +38,26 @@ TRADES_BOOK_COLUMNS = [
     "exit_reason",
     "mode",
 ]
+
+
+def _to_float(val, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    num = pd.to_numeric(val, errors="coerce")
+    if pd.isna(num):
+        return default
+    f = float(num)
+    return f if math.isfinite(f) else default
+
+
+def _to_int(val, default: int = 0) -> int:
+    if val is None:
+        return default
+    num = pd.to_numeric(val, errors="coerce")
+    if pd.isna(num):
+        return default
+    f = float(num)
+    return int(f) if math.isfinite(f) else default
 
 
 def _normalize_day_str(val: str | None) -> str:
@@ -128,8 +149,8 @@ def append_order_row(
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
         "action": str(action).strip().upper(),
-        "price": round(float(price), 2) if price is not None else 0.0,
-        "qty": int(qty),
+        "price": round(_to_float(price, 0.0), 2),
+        "qty": _to_int(qty, 0),
         "mode": str(mode).strip().upper(),
         "status": str(status).strip().upper(),
         "reason": str(reason).strip().replace("\n", " "),
@@ -194,10 +215,10 @@ def record_trade_book(
         "date": ex_ts.strftime("%Y-%m-%d"),
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
-        "qty": int(qty),
-        "entry_price": round(float(entry_price), 2),
-        "exit_price": round(float(exit_price), 2),
-        "pnl": round(float(pnl), 2),
+        "qty": _to_int(qty, 0),
+        "entry_price": round(_to_float(entry_price, 0.0), 2),
+        "exit_price": round(_to_float(exit_price, 0.0), 2),
+        "pnl": round(_to_float(pnl, 0.0), 2),
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
     }
@@ -237,8 +258,8 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "symbol": str(parts[2]).strip(),
                     "side": str(parts[3]).strip(),
                     "action": str(parts[4]).strip(),
-                    "price": pd.to_numeric(parts[5], errors="coerce"),
-                    "qty": pd.to_numeric(parts[6], errors="coerce"),
+                    "price": _to_float(parts[5], 0.0),
+                    "qty": _to_int(parts[6], 0),
                     "mode": str(parts[7]).strip(),
                     "status": str(parts[8]).strip(),
                     "reason": str(parts[9]).strip(),
@@ -251,8 +272,8 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "symbol": str(parts[1]).strip(),
                     "side": str(parts[2]).strip(),
                     "action": str(parts[3]).strip(),
-                    "price": pd.to_numeric(parts[4], errors="coerce"),
-                    "qty": pd.to_numeric(parts[5], errors="coerce"),
+                    "price": _to_float(parts[4], 0.0),
+                    "qty": _to_int(parts[5], 0),
                     "mode": "PAPER",
                     "status": str(parts[6]).strip(),
                     "reason": "",
@@ -289,12 +310,12 @@ def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, l
     details: list[str] = []
 
     for _, r in df_day.iterrows():
-        sym = str(r.get("symbol", "")).strip()
-        side = str(r.get("side", "")).strip().upper()
-        action = str(r.get("action", "")).strip().upper()
-        status = str(r.get("status", "")).strip().upper()
-        price = float(r.get("price", 0.0) or 0.0)
-        qty = int(r.get("qty", 0) or 0)
+        sym = str(r.get("symbol", "") or "").strip()
+        side = str(r.get("side", "") or "").strip().upper()
+        action = str(r.get("action", "") or "").strip().upper()
+        status = str(r.get("status", "") or "").strip().upper()
+        price = _to_float(r.get("price", 0.0), 0.0)
+        qty = _to_int(r.get("qty", 0), 0)
 
         if "REJECT" in status or price <= 0 or qty <= 0:
             continue
@@ -308,12 +329,14 @@ def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, l
                 rem_qty = qty
                 while queue and rem_qty > 0:
                     leg = queue[0]
-                    m_qty = min(int(leg["qty"]), rem_qty)
-                    pnl = round((price - float(leg["price"])) * m_qty, 2)
+                    leg_qty = _to_int(leg.get("qty", 0), 0)
+                    leg_price = _to_float(leg.get("price", 0.0), 0.0)
+                    m_qty = min(leg_qty, rem_qty)
+                    pnl = round((price - leg_price) * m_qty, 2)
                     total_pnl = round(total_pnl + pnl, 2)
                     closed_trades += 1
-                    details.append(f"{sym} ({side}): {float(leg['price']):.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
-                    leg["qty"] = int(leg["qty"]) - m_qty
+                    details.append(f"{sym} ({side}): {leg_price:.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
+                    leg["qty"] = leg_qty - m_qty
                     rem_qty -= m_qty
                     if leg["qty"] <= 0:
                         queue.pop(0)
