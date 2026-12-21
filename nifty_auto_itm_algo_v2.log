@@ -2031,3 +2031,8 @@
 2026-12-14 09:54:37,364 | WARNING | Abnormal VIX value ignored: 64201.9 (check INDIA_VIX_TOKEN)
 2026-12-14 09:54:37,366 | INFO | HALTED (Circuit Breaker: 2 consecutive SL hits)
 2026-12-14 09:55:07,366 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-14 15:25:07) | Trades: 2/4 | Day PnL: Rs -919.75
+2026-12-21 19:09:30,417 | INFO | Nifty Auto ITM Algo V2 Started | Mode: PAPER | Qty: 65 | OI_Shadow: True | Start: 09:45 | NoEntry: 15:05 | SqOff: 15:10 | SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: 45m
+2026-12-21 19:09:34,676 | INFO | Nifty Previous Day Summary (2026-12-21) | Open: 25730.15 | High: 25761.15 | Low: 25532.85 | Close: 25562.55 (-167.6 | -0.65%)
+2026-12-21 19:09:40,516 | INFO | EOD Summary (2026-12-21 (No Data)) | Generated 00:39 IST | ----------------------------------- | Paper Trades (Day): 0 | Completed Trades (Day): 0 | Rejected Orders (Day): 0 | Day PnL: Rs 0.00 | Book All-Time (0 trades): Rs +0.00
+2026-12-21 19:09:41,696 | INFO | EOD Summary (2026-12-21 (No Data)) | Generated 00:39 IST | ----------------------------------- | Paper Trades (Day): 0 | Completed Trades (Day): 0 | Rejected Orders (Day): 0 | Day PnL: Rs 0.00 | Book All-Time (0 trades): Rs +0.00
+2026-12-21 19:09:42,027 | INFO | Nifty Auto ITM Algo V2 Exited Cleanly (2026-12-22 00:39:39) | Trades: 0/4 | Day PnL: Rs 0.00
