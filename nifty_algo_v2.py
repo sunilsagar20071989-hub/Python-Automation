@@ -2,7 +2,9 @@ from datetime import datetime, timedelta
 import atexit
 import csv
 import html
+import json
 import logging
+import math
 import os
 import re
 import time
@@ -82,15 +84,16 @@ TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 TELEGRAM_BOT_TOKEN = _TOKEN
 TELEGRAM_CHAT_ID = _CHAT_ID
 
-PAPER_TRADING = True
+PAPER_TRADING = _get_env_clean("PAPER_TRADING", default="true").lower() == "true"
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True
 TRACK_REJECTED_IN_TRADES_BOOK = False
 USE_CLOSED_SIGNAL_CANDLE = True
 USE_OI_PCR_REJECTION = True
-REJECT_ON_OC_FALLBACK = True
-OI_SHADOW_ONLY = True
-OC_MAX_AGE_SEC = 180.0
-OI_SHADOW_LOG_FILE = "logs/oi_shadow_decisions.csv"
+REJECT_ON_OC_FALLBACK = _get_env_clean("REJECT_ON_OC_FALLBACK", default="true").lower() == "true"
+OI_SHADOW_ONLY = _get_env_clean("OI_SHADOW_ONLY", default="true").lower() == "true"
+OC_MAX_AGE_SEC = float(_get_env_clean("OC_MAX_AGE_SEC", default="180.0"))
+OI_SHADOW_LOG_FILE = _get_env_clean("OI_SHADOW_LOG_FILE", default="logs/oi_shadow_decisions.csv")
+ALGO_STATE_FILE = _get_env_clean("ALGO_STATE_FILE", default="algo_state_v2.json")
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
 EXIT_AFTER_MARKET_CLOSE = True
@@ -128,16 +131,41 @@ PULLBACK_EMA_TOL_PCT = 0.45
 MAX_CANDLE_RANGE_PCT = 0.75
 SIGNAL_TIMEFRAME = "FIVE_MINUTE"
 
-# Indicator & Market Filters (Strict Audit Rules)
+# Indicator & Market Filters (Regime-Adjusted RSI/ROC + EMA Merge Block)
 EMA_FAST = 9
 EMA_SLOW = 21
-EMA_MIN_SPREAD_PTS = 8.0
+EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="8.0"))
+EMA_CLUSTER_RATIO = 0.75
+ALLOW_FRESH_CROSS_ON_MERGE = False
+STRICT_RSI_ROC_GATES = _get_env_clean("STRICT_RSI_ROC_GATES", default="true").lower() == "true"
+ROC_MIN_ABS_BUFFER = float(_get_env_clean("ROC_MIN_ABS_BUFFER", default="0.05"))
 RSI_PERIOD = 14
 ROC_PERIOD = 9
 RSI_CE_MIN = 60.0
 RSI_PE_MAX = 40.0
 ROC_CE_MIN = 0.0
 ROC_PE_MAX = 0.0
+
+REGIME_RSI_BANDS = {
+    "TREND_STRONG": {
+        "ce_min_rsi": 55.0,
+        "pe_max_rsi": 45.0,
+        "ce_min_roc": 0.05,
+        "pe_max_roc": -0.05,
+    },
+    "PULLBACK_CONTINUATION": {
+        "ce_min_rsi": 52.0,
+        "pe_max_rsi": 48.0,
+        "ce_min_roc": 0.03,
+        "pe_max_roc": -0.03,
+    },
+    "CHOP_MERGED": {
+        "ce_min_rsi": 999.0,
+        "pe_max_rsi": -999.0,
+        "ce_min_roc": 999.0,
+        "pe_max_roc": -999.0,
+    },
+}
 
 VIX_MIN = 10.0
 VIX_MAX = 24.0
@@ -164,6 +192,81 @@ MAX_CONSECUTIVE_LOSSES = 2
 MAX_CONSECUTIVE_WINS = 3
 FULL_DAY_HALT_ON_CB = False
 CB_COOLDOWN_MINUTES = 30
+
+
+def get_rsi_roc_thresholds(regime: str = "TREND_STRONG") -> dict:
+    key = (regime or "TREND_STRONG").strip().upper()
+    return REGIME_RSI_BANDS.get(
+        key,
+        {
+            "ce_min_rsi": RSI_CE_MIN,
+            "pe_max_rsi": RSI_PE_MAX,
+            "ce_min_roc": max(ROC_CE_MIN, ROC_MIN_ABS_BUFFER),
+            "pe_max_roc": -max(abs(ROC_PE_MAX), ROC_MIN_ABS_BUFFER),
+        },
+    )
+
+
+def is_ema_merged_or_flat(ema9: float, ema21: float, ema50: float | None = None) -> tuple[bool, str]:
+    if not (math.isfinite(ema9) and math.isfinite(ema21)):
+        return True, "EMA_MERGE(non_finite)"
+    spread_9_21 = abs(ema9 - ema21)
+    if spread_9_21 < EMA_MIN_SPREAD_PTS:
+        return True, f"EMA_MERGE(9-21={spread_9_21:.2f}<{EMA_MIN_SPREAD_PTS:.2f})"
+    if ema50 is not None and math.isfinite(ema50) and ema50 > 0:
+        spread_21_50 = abs(ema21 - ema50)
+        cap = EMA_MIN_SPREAD_PTS * EMA_CLUSTER_RATIO
+        if spread_9_21 < cap and spread_21_50 < cap:
+            return True, f"EMA_CLUSTER(9-21={spread_9_21:.2f},21-50={spread_21_50:.2f})"
+    return False, ""
+
+
+def save_algo_state(
+    now_ist: datetime,
+    trades_today: int,
+    consec_wins: int,
+    consec_losses: int,
+    day_pnl: float,
+    halted_reason: str | None = None,
+    open_position: dict | None = None,
+) -> None:
+    dt = now_ist.astimezone(IST) if getattr(now_ist, "tzinfo", None) else IST.localize(now_ist)
+    parent = os.path.dirname(ALGO_STATE_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {
+        "date": dt.strftime("%Y-%m-%d"),
+        "updated_at": dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "trades_today": int(trades_today),
+        "consec_wins": int(consec_wins),
+        "consec_losses": int(consec_losses),
+        "day_pnl": round(float(day_pnl), 2),
+        "halted_reason": halted_reason,
+        "open_position": open_position,
+    }
+    tmp_path = f"{ALGO_STATE_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp_path, ALGO_STATE_FILE)
+
+
+def load_algo_state(today_str: str) -> dict:
+    if not os.path.exists(ALGO_STATE_FILE):
+        return {}
+    try:
+        with open(ALGO_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or str(data.get("date", "")).strip() != today_str:
+            return {}
+        return data
+    except Exception:
+        return {}
+
+
+def format_square_off_label() -> str:
+    hh, mm = SQUARE_OFF_TIME
+    return f"{hh:02d}:{mm:02d} Square-off"
+
 
 # =====================================================================
 # 2. LOGGING, BOOK WRAPPERS & TELEGRAM
@@ -451,6 +554,20 @@ def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, 
     return
 
 
+def _append_shadow_oi_log(now_ist: datetime, side: str, status: str, reason: str):
+    if not OI_SHADOW_LOG_FILE:
+        return
+    parent = os.path.dirname(OI_SHADOW_LOG_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    exists = os.path.exists(OI_SHADOW_LOG_FILE) and os.path.getsize(OI_SHADOW_LOG_FILE) > 0
+    with open(OI_SHADOW_LOG_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not exists:
+            writer.writerow(["timestamp", "side", "status", "reason", "shadow_only", "reject_on_fallback"])
+        writer.writerow([now_ist.strftime("%Y-%m-%d %H:%M:%S"), side, status, reason, int(OI_SHADOW_ONLY), int(REJECT_ON_OC_FALLBACK)])
+
+
 def fetch_normalized_option_chain(client: SmartConnect) -> tuple[list[dict], datetime | None]:
     try:
         if not hasattr(client, "getOptionChain"):
@@ -482,6 +599,7 @@ def fetch_normalized_option_chain(client: SmartConnect) -> tuple[list[dict], dat
 
 def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None) -> tuple[bool, str]:
     side = side.upper()
+    now_ist = datetime.now(IST)
     if not USE_OI_PCR_REJECTION:
         return True, "OI_FILTER_DISABLED"
 
@@ -502,7 +620,7 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
                 spot=spot,
                 rows=rows,
                 snapshot_ts=snap_ts,
-                now_ts=datetime.now(IST),
+                now_ts=now_ist,
                 cfg=cfg,
                 log_csv=Path(OI_SHADOW_LOG_FILE),
             )
@@ -522,15 +640,18 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
             pcr = pe_oi / ce_oi
             if side == "CE" and pcr < PCR_CE_MIN:
                 msg = f"PCR {pcr:.2f} < {PCR_CE_MIN} blocks CE"
+                _append_shadow_oi_log(now_ist, side, "BLOCK_CE", msg)
                 return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
             if side == "PE" and pcr > PCR_PE_MAX:
                 msg = f"PCR {pcr:.2f} > {PCR_PE_MAX} blocks PE"
+                _append_shadow_oi_log(now_ist, side, "BLOCK_PE", msg)
                 return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
             return True, f"PCR:{pcr:.2f} (CE_OI:{int(ce_oi)}, PE_OI:{int(pe_oi)})"
 
+    _append_shadow_oi_log(now_ist, side, "FALLBACK", "OC_EMPTY_OR_STALE")
     if REJECT_ON_OC_FALLBACK and not OI_SHADOW_ONLY:
-        return False, "NO_TRADE_OC_FALLBACK"
-    return True, "PCR/OI:Fallback_OK"
+        return False, "REJECTED_OI_PCR:Fallback_Blocked"
+    return True, "PCR/OI:Fallback_OK(SHADOW)"
 
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
@@ -591,7 +712,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     row["is_itm"] = True
     row["target_delta"] = TARGET_DELTA
     return row
-
+    
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
 # =====================================================================
@@ -606,6 +727,13 @@ MAX_OPPOSITE_WICK_RATIO = 0.45
 
 _NO_NEW_ENTRY_HM = NO_NEW_ENTRY_TIME
 _HARD_SQ_OFF_HM = HARD_SQUARE_OFF_TIME
+
+
+def _is_finite_num(val) -> bool:
+    try:
+        return val is not None and math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -703,12 +831,29 @@ def classify_opening_and_prev_close(df_15m: pd.DataFrame, now_ist: datetime):
     return open_type, prev_close, day_open
 
 
-def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: float, now_ist: datetime):
+def _classify_regime_for_entry(macro_15m: str, ema9: float, ema21: float, ema50_15m: float, is_merged: bool) -> str:
+    if is_merged:
+        return "CHOP_MERGED"
+    if macro_15m == "BULLISH" and ema9 > ema21:
+        return "TREND_STRONG" if ema21 >= ema50_15m else "PULLBACK_CONTINUATION"
+    if macro_15m == "BEARISH" and ema9 < ema21:
+        return "TREND_STRONG" if ema21 <= ema50_15m else "PULLBACK_CONTINUATION"
+    return "PULLBACK_CONTINUATION"
+
+
+def evaluate_entry_conditions(
+    df_15m: pd.DataFrame,
+    df_sig: pd.DataFrame,
+    vix: float,
+    now_ist: datetime,
+    near_support_bounce: bool = False,
+    near_resistance_reject: bool = False,
+):
     if (df_15m is None or len(df_15m) < 25) or (df_sig is None or len(df_sig) < 25):
         return None, "Insufficient candle history"
     if (now_ist.hour, now_ist.minute) >= _NO_NEW_ENTRY_HM:
         return None, f"Past new-entry cutoff ({_NO_NEW_ENTRY_HM[0]:02d}:{_NO_NEW_ENTRY_HM[1]:02d} IST)"
-    if not (VIX_MIN <= vix <= VIX_MAX):
+    if not (_is_finite_num(vix) and VIX_MIN <= float(vix) <= VIX_MAX):
         return None, f"VIX {vix:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
 
     macro_ctx = get_macro_context_15m(df_15m)
@@ -743,6 +888,7 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
     low_c = float(curr["low"])
     ema9 = float(curr["ema_9"])
     ema21 = float(curr["ema_21"])
+    ema50_5m = float(curr["ema_50"]) if "ema_50" in curr else None
     prev_ema9 = float(prev["ema_9"])
     prev_ema21 = float(prev["ema_21"])
     rsi_val = float(curr["rsi"])
@@ -757,16 +903,20 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
     if body_ratio < MIN_BODY_TO_RANGE_RATIO:
         return None, f"Weak 5m candle body ({body_ratio:.2f} < {MIN_BODY_TO_RANGE_RATIO:.2f})"
 
-    if 40.0 <= rsi_val <= 60.0:
-        return None, f"RSI {rsi_val:.1f} in 40-60 NO-TRADE zone"
-
     ema_spread = abs(ema9 - ema21)
     bull_cross = (prev_ema9 <= prev_ema21) and (ema9 > ema21)
     bear_cross = (prev_ema9 >= prev_ema21) and (ema9 < ema21)
     is_fresh_cross = bull_cross or bear_cross
 
-    if ema_spread < EMA_MIN_SPREAD_PTS and not is_fresh_cross:
-        return None, f"EMA MERGED/FLAT (spread {ema_spread:.1f} < {EMA_MIN_SPREAD_PTS:.1f})"
+    merged, merge_reason = is_ema_merged_or_flat(ema9, ema21, ema50_5m)
+    if merged and not (ALLOW_FRESH_CROSS_ON_MERGE and is_fresh_cross):
+        return None, f"EMA MERGED/FLAT ({merge_reason})"
+
+    ema50_15m = float(macro_ctx.get("ema50", spot))
+    ema200_15m = float(macro_ctx.get("ema200", spot))
+    has_200 = bool(macro_ctx.get("has_200_history", False))
+    regime = _classify_regime_for_entry(macro_15m, ema9, ema21, ema50_15m, merged)
+    bands = get_rsi_roc_thresholds(regime)
 
     bull_aligned = (ema9 > ema21) and (spot > ema9)
     bear_aligned = (ema9 < ema21) and (spot < ema9)
@@ -783,32 +933,42 @@ def evaluate_entry_conditions(df_15m: pd.DataFrame, df_sig: pd.DataFrame, vix: f
         else f"{open_type} EMA/PrevClose"
     )
 
-    ema50_15m = float(macro_ctx.get("ema50", spot))
-    ema200_15m = float(macro_ctx.get("ema200", spot))
-    has_200 = bool(macro_ctx.get("has_200_history", False))
-
     upper_wick_ratio = (high_c - max(open_c, spot)) / candle_rng
     lower_wick_ratio = (min(open_c, spot) - low_c) / candle_rng
 
-    if macro_15m == "BULLISH" and (bull_cross or bull_aligned) and rsi_val > RSI_CE_MIN and roc_val > ROC_CE_MIN:
+    if macro_15m == "BULLISH" and (bull_cross or bull_aligned):
+        if near_resistance_reject:
+            return None, "CE blocked: near resistance rejection"
+        if STRICT_RSI_ROC_GATES:
+            if rsi_val < bands["ce_min_rsi"]:
+                return None, f"CE RSI {rsi_val:.1f} < {bands['ce_min_rsi']:.1f} ({regime})"
+            if roc_val < bands["ce_min_roc"]:
+                return None, f"CE ROC {roc_val:+.2f} < {bands['ce_min_roc']:+.2f} ({regime})"
         if REQUIRE_50EMA_ALIGNMENT_15M and spot < ema50_15m:
             return None, f"CE blocked: Spot {spot:.1f} < 15m 50EMA {ema50_15m:.1f}"
         if upper_wick_ratio > MAX_OPPOSITE_WICK_RATIO:
             return None, f"CE blocked: upper wick rejection ({upper_wick_ratio:.2f})"
         cap_tag = " | 200EMA_CAP" if (SOFT_200EMA_SIZE_CAP and has_200 and spot < ema200_15m) else ""
         return "CE", (
-            f"CE Signal | {loc_desc} | 15m:BULLISH | "
+            f"CE Signal | {loc_desc} | 15m:BULLISH ({regime}) | "
             f"RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f} | Spread:{ema_spread:.1f}{cap_tag}"
         )
 
-    if macro_15m == "BEARISH" and (bear_cross or bear_aligned) and rsi_val < RSI_PE_MAX and roc_val < ROC_PE_MAX:
+    if macro_15m == "BEARISH" and (bear_cross or bear_aligned):
+        if near_support_bounce:
+            return None, "PE blocked: near support bounce (SUPPORT_TRAP)"
+        if STRICT_RSI_ROC_GATES:
+            if rsi_val > bands["pe_max_rsi"]:
+                return None, f"PE RSI {rsi_val:.1f} > {bands['pe_max_rsi']:.1f} ({regime})"
+            if roc_val > bands["pe_max_roc"]:
+                return None, f"PE ROC {roc_val:+.2f} > {bands['pe_max_roc']:+.2f} ({regime})"
         if REQUIRE_50EMA_ALIGNMENT_15M and spot > ema50_15m:
             return None, f"PE blocked: Spot {spot:.1f} > 15m 50EMA {ema50_15m:.1f}"
         if lower_wick_ratio > MAX_OPPOSITE_WICK_RATIO:
             return None, f"PE blocked: lower wick rejection ({lower_wick_ratio:.2f})"
         cap_tag = " | 200EMA_CAP" if (SOFT_200EMA_SIZE_CAP and has_200 and spot > ema200_15m) else ""
         return "PE", (
-            f"PE Signal | {loc_desc} | 15m:BEARISH | "
+            f"PE Signal | {loc_desc} | 15m:BEARISH ({regime}) | "
             f"RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f} | Spread:{ema_spread:.1f}{cap_tag}"
         )
 
@@ -955,7 +1115,7 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
     status_tag = "PAPER_EXECUTED" if has_sufficient_funds else "PAPER_EXECUTED_NO_FUNDS"
     log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info} | {margin_note}".strip(" |"))
     return True, status_tag
-
+    
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
@@ -1053,33 +1213,53 @@ def _send_4pm_eod_summary(
             logger.warning(f"4PM summary CSV read warning: {exc}")
 
         final_rejected = max(rejected_count, csv_rejected_rows)
+        safe_pnl = float(day_pnl) if _is_finite_num(day_pnl) else 0.0
         msg = (
             f"4:00 PM EOD Summary ({today_str})\n"
             f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
             f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
             f"Rejected Orders: {final_rejected}\n"
-            f"Session Day PnL: Rs {day_pnl:+.2f}"
+            f"Session Day PnL: Rs {safe_pnl:+.2f}"
         )
 
     send_tg(msg)
     eod_summary_state["4pm_sent"] = today_str
 
 
+def _serialize_open_trade(trade: ActiveOptionTrade | None) -> dict | None:
+    if trade is None:
+        return None
+    return {
+        "symbol": trade.symbol,
+        "token": str(trade.token),
+        "side": trade.side,
+        "entry_price": float(trade.entry_price),
+        "qty": int(trade.qty),
+        "mode_tag": trade.mode_tag,
+        "entry_time": trade.entry_time.isoformat(),
+        "sl_price": float(trade.sl_price),
+        "target_price": float(trade.target_price),
+        "profit_locked": bool(trade.profit_locked),
+    }
+
+
 def run_algo():
     base_qty = LOT_QTY * LOTS_PER_TRADE
     start_now = datetime.now(IST)
+    today_init_str = start_now.strftime("%Y-%m-%d")
     sent_brief_tags: set[str] = set()
     eod_summary_state: dict[str, str] = {}
 
     no_new_entry_hm = NO_NEW_ENTRY_TIME
     hard_sq_off_hm = HARD_SQUARE_OFF_TIME
+    sq_off_label = format_square_off_label()
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
         f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
         f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
         if USE_FIXED_INR_TARGETS
-        else f"SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: {MAX_HOLD_MINUTES}m"
+        else f"SL: -{SL_PCT*100:.1f}% | Target: +{TARGET_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
     send_tg(
@@ -1108,17 +1288,20 @@ def run_algo():
         logger.warning("Exiting because SmartAPI client could not be initialized.")
         return
 
+    saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = None
     last_trade_dt: datetime | None = None
     cb_cooldown_until: datetime | None = None
-    trades_today = 0
+    trades_today = int(saved_state.get("trades_today", 0) or 0)
     rejected_count = 0
-    consec_losses = 0
-    consec_wins = 0
-    day_pnl = 0.0
-    halted_reason: str | None = None
+    consec_losses = int(saved_state.get("consec_losses", 0) or 0)
+    consec_wins = int(saved_state.get("consec_wins", 0) or 0)
+    day_pnl = float(saved_state.get("day_pnl", 0.0) or 0.0) if _is_finite_num(saved_state.get("day_pnl", 0.0)) else 0.0
+    halted_reason: str | None = saved_state.get("halted_reason")
     last_hb = datetime.now(IST) - timedelta(minutes=HEARTBEAT_MINUTES)
     last_status = "Initializing..."
+    last_error_alert_ts = 0.0
+    error_alert_cooldown_sec = 300.0
 
     while True:
         now = datetime.now(IST)
@@ -1135,6 +1318,7 @@ def run_algo():
         is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
         if is_closed:
             _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl)
+            save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
             if EXIT_AFTER_MARKET_CLOSE and trade is None:
                 exit_msg = (
                     f"Nifty Auto ITM Algo V2 Exited Cleanly ({now.strftime('%Y-%m-%d %H:%M:%S')}) | "
@@ -1173,7 +1357,7 @@ def run_algo():
                 if should_exit and eval_reason:
                     exit_reason = eval_reason
                     if "Profit Lock Hit" in eval_reason:
-                        outcome = "WIN" if COUNT_BE_AS_LOSS is False else ("LOSS" if ltp < trade.entry_price else "WIN")
+                        outcome = "WIN" if not COUNT_BE_AS_LOSS else ("LOSS" if ltp < trade.entry_price else "WIN")
                     elif "Target Hit" in eval_reason:
                         outcome = "WIN"
                     elif "SL Hit" in eval_reason:
@@ -1184,12 +1368,12 @@ def run_algo():
                     exit_reason = f"Hard EOD Square-off ({hard_sq_off_hm[0]:02d}:{hard_sq_off_hm[1]:02d})"
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
                 elif now >= sq_off_dt:
-                    exit_reason = "03:10 PM Square-off"
+                    exit_reason = sq_off_label
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
 
                 if exit_reason:
                     pnl = trade.unrealized_pnl(ltp)
-                    day_pnl = round(day_pnl + pnl, 2)
+                    day_pnl = round(day_pnl + (pnl if _is_finite_num(pnl) else 0.0), 2)
 
                     if outcome == "LOSS":
                         consec_losses += 1
@@ -1239,6 +1423,7 @@ def run_algo():
 
                     trade = None
                     last_trade_dt = now
+                    save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, None)
 
             else:
                 cooldown_rem = (
@@ -1261,7 +1446,7 @@ def run_algo():
                 elif now >= no_entry_dt:
                     last_status = f"Past {no_new_entry_hm[0]:02d}:{no_new_entry_hm[1]:02d} new-entry cutoff"
                 elif now >= sq_off_dt:
-                    last_status = "Past 03:10 PM square-off cutoff"
+                    last_status = f"Past {sq_off_label} cutoff"
                 elif cooldown_rem > 0:
                     last_status = f"Cooldown active ({cooldown_rem:.1f}m left)"
                 elif trades_today >= MAX_DAILY_TRADES:
@@ -1287,53 +1472,53 @@ def run_algo():
                                 status="REJECTED_OI_PCR", notes=f"{reason} | {oi_info}"
                             )
                             last_status = f"Rejected by OI/PCR ({oi_info})"
-                            time.sleep(SCAN_INTERVAL_SEC)
-                            continue
-
-                        trade_qty = LOT_QTY if ("200EMA_CAP" in reason and LOTS_PER_TRADE > 1) else base_qty
-                        contract = select_itm_060_contract(nifty_df, spot, side)
-                        itm_depth = float(contract.get("itm_depth_pts", -1)) if isinstance(contract, dict) else -1.0
-
-                        if not contract or not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
-                            rejected_count += 1
-                            log_v2_order(
-                                now, f"NIFTY_{side}", side, "BUY", 0.0, trade_qty,
-                                status="REJECTED_NO_CONTRACT",
-                                notes=f"Spot:{spot:.1f} | ITM_Depth:{itm_depth:.1f} | {reason}"
-                            )
-                            send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
+                            save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, None)
                         else:
-                            sym = contract["symbol"]
-                            tok = str(contract["token"])
-                            fallback_prem = 165.0 if side == "CE" else 160.0
-                            entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
+                            trade_qty = LOT_QTY if ("200EMA_CAP" in reason and LOTS_PER_TRADE > 1) else base_qty
+                            contract = select_itm_060_contract(nifty_df, spot, side)
+                            itm_depth = float(contract.get("itm_depth_pts", -1)) if isinstance(contract, dict) else -1.0
 
-                            accepted, status_tag = submit_order_with_book_tracking(
-                                client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
-                            )
-                            if accepted:
-                                trade = ActiveOptionTrade(
-                                    sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
-                                )
-                                last_trade_dt = now
-                                trades_today += 1
-                                level_summary = (
-                                    f"SL: {trade.sl_price:.2f} (-Rs {MAX_LOSS_INR:.0f}) | "
-                                    f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
-                                    f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
-                                    if USE_FIXED_INR_TARGETS
-                                    else f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)"
-                                )
-                                send_tg(
-                                    f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                    f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
-                                    f"{level_summary}\n"
-                                    f"{reason} | {oi_info}"
-                                )
-                            else:
+                            if not contract or not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
                                 rejected_count += 1
-                                if LOG_TRADE_EVEN_WITHOUT_FUNDS:
-                                    last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
+                                log_v2_order(
+                                    now, f"NIFTY_{side}", side, "BUY", 0.0, trade_qty,
+                                    status="REJECTED_NO_CONTRACT",
+                                    notes=f"Spot:{spot:.1f} | ITM_Depth:{itm_depth:.1f} | {reason}"
+                                )
+                                send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
+                            else:
+                                sym = contract["symbol"]
+                                tok = str(contract["token"])
+                                fallback_prem = 165.0 if side == "CE" else 160.0
+                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
+
+                                accepted, status_tag = submit_order_with_book_tracking(
+                                    client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
+                                )
+                                if accepted:
+                                    trade = ActiveOptionTrade(
+                                        sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
+                                    )
+                                    last_trade_dt = now
+                                    trades_today += 1
+                                    save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
+                                    level_summary = (
+                                        f"SL: {trade.sl_price:.2f} (-Rs {MAX_LOSS_INR:.0f}) | "
+                                        f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
+                                        f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
+                                        if USE_FIXED_INR_TARGETS
+                                        else f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.2f}%)"
+                                    )
+                                    send_tg(
+                                        f"ENTRY ({side}) {sym} [{status_tag}]\n"
+                                        f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
+                                        f"{level_summary}\n"
+                                        f"{reason} | {oi_info}"
+                                    )
+                                else:
+                                    rejected_count += 1
+                                    if LOG_TRADE_EVEN_WITHOUT_FUNDS:
+                                        last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
 
             logger.info(last_status)
 
@@ -1363,7 +1548,10 @@ def run_algo():
 
             err_msg = f"Algo error: {exc}"
             logger.exception(err_msg)
-            send_tg(err_msg)
+            now_mono = time.monotonic()
+            if now_mono - last_error_alert_ts >= error_alert_cooldown_sec:
+                send_tg(err_msg)
+                last_error_alert_ts = now_mono
 
         time.sleep(SCAN_INTERVAL_SEC)
 
