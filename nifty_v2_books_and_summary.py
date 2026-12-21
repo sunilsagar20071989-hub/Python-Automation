@@ -1,7 +1,9 @@
 import csv
+import math
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
 import pandas as pd
 import requests
 
@@ -38,8 +40,34 @@ TRADES_BOOK_COLUMNS = [
 ]
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        num = float(val)
+        return int(num) if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_ist(dt: datetime) -> datetime:
+    if getattr(dt, "tzinfo", None) is not None and dt.tzinfo.utcoffset(dt) is not None:
+        return dt.astimezone(IST)
+    return dt.replace(tzinfo=IST)
+
+
 def is_after_eod_cutoff(now: datetime | None = None, cutoff_hm: tuple[int, int] = (15, 25)) -> bool:
-    ts = (now or datetime.now(IST)).astimezone(IST)
+    ts = _to_ist(now or datetime.now(IST))
     return (ts.hour, ts.minute) >= cutoff_hm
 
 
@@ -104,7 +132,7 @@ def append_order_row(
     file_path: str = ORDERS_BOOK_FILE,
 ) -> dict:
     init_orders_book(file_path)
-    ts = (now or datetime.now(IST)).astimezone(IST)
+    ts = _to_ist(now or datetime.now(IST))
 
     row = {
         "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -112,8 +140,8 @@ def append_order_row(
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
         "action": str(action).strip().upper(),
-        "price": round(float(price), 2) if price is not None else 0.0,
-        "qty": int(qty),
+        "price": round(_safe_float(price, 0.0), 2),
+        "qty": _safe_int(qty, 0),
         "mode": str(mode).strip().upper(),
         "status": str(status).strip().upper(),
         "reason": str(reason).strip().replace("\n", " "),
@@ -169,8 +197,8 @@ def record_trade_book(
     file_path: str = TRADES_BOOK_FILE,
 ) -> dict:
     init_trades_book(file_path)
-    ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
-    en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
+    ex_ts = _to_ist(exit_time)
+    en_ts = _to_ist(entry_time)
 
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -178,10 +206,10 @@ def record_trade_book(
         "date": ex_ts.strftime("%Y-%m-%d"),
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
-        "qty": int(qty),
-        "entry_price": round(float(entry_price), 2),
-        "exit_price": round(float(exit_price), 2),
-        "pnl": round(float(pnl), 2),
+        "qty": _safe_int(qty, 0),
+        "entry_price": round(_safe_float(entry_price, 0.0), 2),
+        "exit_price": round(_safe_float(exit_price, 0.0), 2),
+        "pnl": round(_safe_float(pnl, 0.0), 2),
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
     }
@@ -197,19 +225,16 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
         return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
 
-    with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
-        first_line = f.readline().strip()
-
-    has_header = first_line.startswith("timestamp,")
     raw_rows: list[dict] = []
-
-    with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
+    with open(file_path, mode="r", encoding="utf-8", errors="replace", newline="") as f:
         reader = csv.reader(f)
-        if has_header:
-            next(reader, None)
-        for parts in reader:
-            if not parts:
+        for idx, parts in enumerate(reader):
+            if not parts or all(str(x).strip() == "" for x in parts):
                 continue
+            first_col = str(parts[0]).strip().lower()
+            if idx == 0 and first_col in ("timestamp", "entry_time"):
+                continue
+
             ts_str = str(parts[0]).strip()
             dt_parsed = pd.to_datetime(ts_str, format="mixed", errors="coerce")
             date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
@@ -221,8 +246,8 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "symbol": str(parts[2]).strip(),
                     "side": str(parts[3]).strip(),
                     "action": str(parts[4]).strip(),
-                    "price": pd.to_numeric(parts[5], errors="coerce"),
-                    "qty": pd.to_numeric(parts[6], errors="coerce"),
+                    "price": _safe_float(parts[5], 0.0),
+                    "qty": _safe_int(parts[6], 0),
                     "mode": str(parts[7]).strip(),
                     "status": str(parts[8]).strip(),
                     "reason": str(parts[9]).strip(),
@@ -235,8 +260,8 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                     "symbol": str(parts[1]).strip(),
                     "side": str(parts[2]).strip(),
                     "action": str(parts[3]).strip(),
-                    "price": pd.to_numeric(parts[4], errors="coerce"),
-                    "qty": pd.to_numeric(parts[5], errors="coerce"),
+                    "price": _safe_float(parts[4], 0.0),
+                    "qty": _safe_int(parts[5], 0),
                     "mode": "PAPER",
                     "status": str(parts[6]).strip(),
                     "reason": "",
@@ -262,7 +287,7 @@ def load_orders_book(
 
 
 def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, list[str]]:
-    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (partial fills supported)."""
+    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (partial fills & NaN-safe)."""
     if df_day is None or df_day.empty:
         return 0.0, 0, []
 
@@ -276,8 +301,8 @@ def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, l
         side = str(r.get("side", "")).strip().upper()
         action = str(r.get("action", "")).strip().upper()
         status = str(r.get("status", "")).strip().upper()
-        price = float(r.get("price", 0.0) or 0.0)
-        qty = int(r.get("qty", 0) or 0)
+        price = _safe_float(r.get("price"), 0.0)
+        qty = _safe_int(r.get("qty"), 0)
 
         if "REJECT" in status or price <= 0 or qty <= 0:
             continue
@@ -291,12 +316,13 @@ def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, l
                 rem_qty = qty
                 while queue and rem_qty > 0:
                     leg = queue[0]
-                    m_qty = min(int(leg["qty"]), rem_qty)
-                    pnl = round((price - float(leg["price"])) * m_qty, 2)
+                    m_qty = min(_safe_int(leg["qty"], 0), rem_qty)
+                    leg_price = _safe_float(leg["price"], 0.0)
+                    pnl = round((price - leg_price) * m_qty, 2)
                     total_pnl = round(total_pnl + pnl, 2)
                     closed_trades += 1
-                    details.append(f"{sym} ({side}): {float(leg['price']):.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
-                    leg["qty"] = int(leg["qty"]) - m_qty
+                    details.append(f"{sym} ({side}): {leg_price:.2f} -> {price:.2f} | PnL: Rs {pnl:+.2f}")
+                    leg["qty"] = _safe_int(leg["qty"], 0) - m_qty
                     rem_qty -= m_qty
                     if leg["qty"] <= 0:
                         queue.pop(0)
@@ -331,32 +357,44 @@ def build_summary(
             valid_dates.extend(
                 d for d in df_all_orders["date"].dropna().astype(str).str.strip() if d
             )
-        if not t_df.empty and "exit_time" in t_df.columns:
-            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
-            valid_dates.extend(t_dt.dropna().dt.strftime("%Y-%m-%d").tolist())
+        if not t_df.empty:
+            date_col = "date" if "date" in t_df.columns else ("exit_time" if "exit_time" in t_df.columns else None)
+            if date_col:
+                t_dt = pd.to_datetime(t_df[date_col], format="mixed", errors="coerce")
+                valid_dates.extend(t_dt.dropna().dt.strftime("%Y-%m-%d").tolist())
         valid_dates = sorted(set(valid_dates))
         if valid_dates:
             effective_day = valid_dates[-1]
             df_day = load_orders_book(target_date=effective_day, file_path=orders_file)
-            showing_fallback = True
+            showing_fallback = effective_day != requested_day
 
     all_time_trades = 0
     all_time_pnl = 0.0
     trades_pnl = 0.0
     has_day_trades_file_rows = False
+    t_day_df = pd.DataFrame()
 
     if not t_df.empty and "pnl" in t_df.columns:
         pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
         all_time_trades = int(len(t_df))
         all_time_pnl = round(float(pnl_num.sum()), 2)
-        if "exit_time" in t_df.columns:
-            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
+        date_col = "date" if "date" in t_df.columns else ("exit_time" if "exit_time" in t_df.columns else None)
+        if date_col:
+            t_dt = pd.to_datetime(t_df[date_col], format="mixed", errors="coerce")
             t_day_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == effective_day]
             if not t_day_df.empty:
                 has_day_trades_file_rows = True
                 trades_pnl = round(float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
 
     if df_day.empty:
+        if has_day_trades_file_rows:
+            day_label = f"{effective_day} (Trades Only)"
+            return (
+                f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+                f"-----------------------------------\n"
+                f"Completed Trades (Day): {len(t_day_df)}\n"
+                f"Day PnL: Rs {trades_pnl:+.2f} | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+            )
         day_label = f"{requested_day} (No Data)"
         return (
             f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
