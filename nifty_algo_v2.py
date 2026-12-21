@@ -1167,17 +1167,10 @@ def _send_4pm_eod_summary(
     rejected_count: int,
     trades_today: int,
     day_pnl: float,
-    force_send: bool = False,
+    force_send: bool = True,
 ):
-    today_str = now.strftime("%Y-%m-%d")
-    session_date = (
-        (now.date() - timedelta(days=1)).strftime("%Y-%m-%d")
-        if now.hour < 9
-        else today_str
-    )
-
-    if not force_send and (now.hour, now.minute) < (16, 0):
-        return
+    prev_day = (now.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+    session_date = prev_day
 
     send_key = f"eod:{session_date}"
     if not force_send and eod_summary_state.get("last_sent_key") == send_key:
