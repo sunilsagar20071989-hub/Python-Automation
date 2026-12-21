@@ -1,6 +1,9 @@
 import argparse
 import csv
+import hashlib
+import json
 import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -10,6 +13,7 @@ IST = ZoneInfo("Asia/Kolkata")
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
 EXCEL_REPORT_FILE = "nifty_v2_report.xlsx"
+TG_DEDUP_STATE_FILE = ".tg_dedup_state.json"
 
 ORDERS_BOOK_COLUMNS = [
     "timestamp",
@@ -25,6 +29,7 @@ ORDERS_BOOK_COLUMNS = [
     "notes",
 ]
 
+# Unified 14-column schema matching trades_book_v2.csv
 TRADES_BOOK_COLUMNS = [
     "entry_time",
     "exit_time",
@@ -35,8 +40,11 @@ TRADES_BOOK_COLUMNS = [
     "entry_price",
     "exit_price",
     "pnl",
+    "pnl_pct",
     "exit_reason",
     "mode",
+    "status",
+    "notes",
 ]
 
 
@@ -45,17 +53,51 @@ def is_after_eod_cutoff(now: datetime | None = None, cutoff_hm: tuple[int, int] 
     return (ts.hour, ts.minute) >= cutoff_hm
 
 
-def send_telegram(msg: str) -> bool:
+def _load_tg_dedup_state() -> dict:
+    if not os.path.exists(TG_DEDUP_STATE_FILE):
+        return {}
+    try:
+        with open(TG_DEDUP_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_tg_dedup_state(state: dict) -> None:
+    try:
+        with open(TG_DEDUP_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception:
+        pass
+
+
+def send_telegram(msg: str, dedup_window_sec: int = 120) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id or not msg:
         return False
+
+    clean_msg = msg[:3800]
+    msg_hash = hashlib.sha256(f"{chat_id}:{clean_msg}".encode("utf-8")).hexdigest()[:16]
+    now_ts = time.time()
+
+    state = _load_tg_dedup_state()
+    last_ts = float(state.get(msg_hash, 0.0) or 0.0)
+    if dedup_window_sec > 0 and (now_ts - last_ts) < dedup_window_sec:
+        return True
+
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat_id, "text": msg[:3800]},
+            data={"chat_id": chat_id, "text": clean_msg},
             timeout=10,
         )
+        if r.ok:
+            # Prune old entries so state file stays small
+            pruned = {k: v for k, v in state.items() if (now_ts - float(v or 0.0)) < 86400}
+            pruned[msg_hash] = now_ts
+            _save_tg_dedup_state(pruned)
         return r.ok
     except Exception:
         return False
@@ -178,11 +220,17 @@ def record_trade_book(
     pnl: float,
     exit_reason: str,
     mode_tag: str = "PAPER",
+    status: str = "CLOSED",
+    notes: str = "",
     file_path: str = TRADES_BOOK_FILE,
 ) -> dict:
     init_trades_book(file_path)
     ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
     en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
+    ep = float(entry_price)
+    xp = float(exit_price)
+    pnl_pct = round(((xp - ep) / ep) * 100.0, 2) if ep > 0 else 0.0
+
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
         "exit_time": ex_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -190,11 +238,14 @@ def record_trade_book(
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
         "qty": int(qty),
-        "entry_price": round(float(entry_price), 2),
-        "exit_price": round(float(exit_price), 2),
+        "entry_price": round(ep, 2),
+        "exit_price": round(xp, 2),
         "pnl": round(float(pnl), 2),
+        "pnl_pct": pnl_pct,
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
+        "status": str(status).strip().upper(),
+        "notes": str(notes).strip().replace("\n", " "),
     }
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS).writerow(row)
@@ -254,6 +305,64 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     if not raw_rows:
         return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
     return pd.DataFrame(raw_rows, columns=ORDERS_BOOK_COLUMNS)
+
+
+def _read_trades_normalized(file_path: str = TRADES_BOOK_FILE) -> pd.DataFrame:
+    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+        return pd.DataFrame(columns=TRADES_BOOK_COLUMNS)
+
+    rows: list[dict] = []
+    with open(file_path, mode="r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.reader(f)
+        for idx, parts in enumerate(reader, start=1):
+            if not parts or all(str(x).strip() == "" for x in parts):
+                continue
+            if idx == 1 and str(parts[0]).strip().lower() == "entry_time":
+                continue
+
+            # Legacy 10-col row without explicit date column
+            if len(parts) == 10 and str(parts[2]).strip() not in ("CE", "PE"):
+                entry_t, exit_t, sym, side, qty, ep, xp, pnl, reason, mode = parts
+                rows.append({
+                    "entry_time": entry_t.strip(),
+                    "exit_time": exit_t.strip(),
+                    "date": exit_t.strip()[:10],
+                    "symbol": sym.strip(),
+                    "side": side.strip(),
+                    "qty": pd.to_numeric(qty, errors="coerce"),
+                    "entry_price": pd.to_numeric(ep, errors="coerce"),
+                    "exit_price": pd.to_numeric(xp, errors="coerce"),
+                    "pnl": pd.to_numeric(pnl, errors="coerce"),
+                    "pnl_pct": None,
+                    "exit_reason": reason.strip(),
+                    "mode": mode.strip(),
+                    "status": "CLOSED",
+                    "notes": "",
+                })
+            else:
+                padded = (list(parts) + [""] * 14)[:14]
+                exit_t = str(padded[1]).strip()
+                date_val = str(padded[2]).strip() or exit_t[:10]
+                rows.append({
+                    "entry_time": str(padded[0]).strip(),
+                    "exit_time": exit_t,
+                    "date": date_val,
+                    "symbol": str(padded[3]).strip(),
+                    "side": str(padded[4]).strip(),
+                    "qty": pd.to_numeric(padded[5], errors="coerce"),
+                    "entry_price": pd.to_numeric(padded[6], errors="coerce"),
+                    "exit_price": pd.to_numeric(padded[7], errors="coerce"),
+                    "pnl": pd.to_numeric(padded[8], errors="coerce"),
+                    "pnl_pct": pd.to_numeric(padded[9], errors="coerce"),
+                    "exit_reason": str(padded[10]).strip(),
+                    "mode": str(padded[11]).strip() or "PAPER",
+                    "status": str(padded[12]).strip() or "CLOSED",
+                    "notes": str(padded[13]).strip(),
+                })
+
+    if not rows:
+        return pd.DataFrame(columns=TRADES_BOOK_COLUMNS)
+    return pd.DataFrame(rows, columns=TRADES_BOOK_COLUMNS)
 
 
 def load_orders_book(target_date: str | None = None, file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
@@ -322,12 +431,7 @@ def build_summary(
     df_day = load_orders_book(target_date=requested_day, file_path=orders_file)
     showing_fallback = False
 
-    t_df = pd.DataFrame()
-    if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
-        try:
-            t_df = pd.read_csv(trades_file)
-        except Exception:
-            t_df = pd.DataFrame()
+    t_df = _read_trades_normalized(trades_file)
 
     if df_day.empty and fallback_to_last_active:
         valid_dates: list[str] = []
@@ -335,41 +439,90 @@ def build_summary(
             valid_dates.extend(
                 d for d in df_all_orders["date"].dropna().astype(str).str.strip() if d
             )
-        if not t_df.empty and "exit_time" in t_df.columns:
-            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
-            valid_dates.extend(t_dt.dropna().dt.strftime("%Y-%m-%d").tolist())
+        if not t_df.empty and "date" in t_df.columns:
+            valid_dates.extend(
+                d for d in t_df["date"].dropna().astype(str).str.strip() if d
+            )
         valid_dates = sorted(set(valid_dates))
         if valid_dates:
             effective_day = valid_dates[-1]
             df_day = load_orders_book(target_date=effective_day, file_path=orders_file)
-            showing_fallback = True
+            showing_fallback = effective_day != requested_day
 
     all_time_trades = 0
     all_time_pnl = 0.0
+    trades_day_count = 0
     trades_day_pnl = 0.0
 
     if not t_df.empty and "pnl" in t_df.columns:
         pnl_num = pd.to_numeric(t_df["pnl"], errors="coerce").fillna(0.0)
         all_time_trades = int(len(t_df))
         all_time_pnl = round(float(pnl_num.sum()), 2)
-        if "exit_time" in t_df.columns:
-            t_dt = pd.to_datetime(t_df["exit_time"], format="mixed", errors="coerce")
-            t_day_df = t_df[t_dt.dt.strftime("%Y-%m-%d") == effective_day]
-            if not t_day_df.empty:
-                trades_day_pnl = round(
-                    float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()),
-                    2,
-                )
+
+        t_day_df = t_df[t_df["date"].astype(str).str.strip() == effective_day]
+        if not t_day_df.empty:
+            trades_day_count = int(len(t_day_df))
+            trades_day_pnl = round(
+                float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()),
+                2,
+            )
 
     if df_day.empty:
+        label = (
+            f"{effective_day} (Fallback from {requested_day})"
+            if showing_fallback
+            else (effective_day if trades_day_count > 0 else f"{requested_day} (No Data)")
+        )
         return (
-            f"EOD Summary ({requested_day}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+            f"EOD Summary ({label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
             f"-----------------------------------\n"
-            f"Paper Trades (Day): 0\n"
-            f"Completed Trades (Day): 0\n"
+            f"Paper Trades (Day): {trades_day_count}\n"
+            f"Completed Trades (Day): {trades_day_count}\n"
             f"Rejected Orders (Day): 0\n"
-            f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+            f"Day PnL: Rs {trades_day_pnl:+.2f} | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
         )
 
     status_s = df_day["status"].astype(str).str.upper()
-    action_s = df
+    action_s = df_day["action"].astype(str).str.upper()
+
+    rejected_count = int(status_s.str.contains("REJECT", na=False).sum())
+    buy_orders = int((action_s == "BUY").sum())
+    order_pnl, closed_from_orders, _ = compute_session_pnl_from_orders(df_day)
+
+    completed_trades = trades_day_count if trades_day_count > 0 else closed_from_orders
+    day_pnl = trades_day_pnl if trades_day_count > 0 else order_pnl
+    paper_trades = max(buy_orders, completed_trades)
+
+    label = f"{effective_day} (Fallback from {requested_day})" if showing_fallback else effective_day
+    return (
+        f"EOD Summary ({label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
+        f"-----------------------------------\n"
+        f"Paper Trades (Day): {paper_trades}\n"
+        f"Completed Trades (Day): {completed_trades}\n"
+        f"Rejected Orders (Day): {rejected_count}\n"
+        f"Day PnL: Rs {day_pnl:+.2f} | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Nifty V2 books & EOD summary helper")
+    parser.add_argument("--date", dest="target_date", default=None, help="Target date YYYY-MM-DD")
+    parser.add_argument("--orders", default=ORDERS_BOOK_FILE)
+    parser.add_argument("--trades", default=TRADES_BOOK_FILE)
+    parser.add_argument("--no-fallback", action="store_true")
+    parser.add_argument("--send-tg", action="store_true")
+    args = parser.parse_args()
+
+    summary = build_summary(
+        target_date=args.target_date,
+        orders_file=args.orders,
+        trades_file=args.trades,
+        fallback_to_last_active=not args.no_fallback,
+    )
+    print(summary)
+    if args.send_tg:
+        send_telegram(summary)
+
+
+if __name__ == "__main__":
+    main()
