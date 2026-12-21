@@ -1169,6 +1169,11 @@ def _send_4pm_eod_summary(
     day_pnl: float,
 ):
     today_str = now.strftime("%Y-%m-%d")
+    session_date = (
+        (now.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        if now.hour < 9
+        else today_str
+    )
     if (now.hour, now.minute) < (16, 0):
         return
     if eod_summary_state.get("4pm_sent") == today_str:
@@ -1178,7 +1183,7 @@ def _send_4pm_eod_summary(
     try:
         from nifty_v2_books_and_summary import build_summary
         built = build_summary(
-            target_date=today_str,
+            target_date=session_date,
             orders_file=ORDERS_BOOK_FILE,
             trades_file=TRADES_BOOK_FILE,
             fallback_to_last_active=True,
