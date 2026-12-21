@@ -1,9 +1,7 @@
 import csv
+import os
 import shutil
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
-IST = ZoneInfo("Asia/Kolkata")
 FILE = "trades_book_v2.csv"
 BACKUP = "trades_book_v2.csv.bak"
 
@@ -13,27 +11,6 @@ COLS_14 = [
     "mode", "status", "notes",
 ]
 
-shutil.copy2(FILE, BACKUP)
-
-fixed_rows = []
-with open(BACKUP, "r", encoding="utf-8", errors="replace", newline="") as f:
-    reader = csv.reader(f)
-    for row in reader:
-        if not row or row[0] == "entry_time":
-            continue
-        # Legacy 9-col rows (2026-12-14): [entry, exit, sym, side, qty, ep, xp, pnl, reason, mode]
-        if len(row) == 10 and "2026-12-14" in row[1]:
-            entry_t, exit_t, sym, side, qty, ep, xp, pnl, reason, mode = row
-            ep_f, xp_f = float(ep), float(xp)
-            pnl_pct = round(((xp_f - ep_f) / ep_f) * 100.0, 2) if ep_f else 0.0
-            fixed_rows.append([
-                entry_t, exit_t, exit_t[:10], sym, side, qty, ep, xp, pnl,
-                str(pnl_pct), reason, mode, "CLOSED", "LEGACY_MIGRATED"
-            ])
-        else:
-            padded = (row + [""] * 14)[:14]
-            fixed_rows.append(padded)
-
 trades_21 = [
     ("2026-12-21 09:45:00", "2026-12-21 09:54:00", "NIFTY22DEC2625750PE", "PE", "65", "174.50", "158.45", "-1043.25", "SL Hit (158.45 <= 162.28)", "BACKFILL_21_12"),
     ("2026-12-21 10:06:00", "2026-12-21 10:13:00", "NIFTY22DEC2625750PE", "PE", "65", "182.70", "196.40", "890.50", "Profit Lock Hit (196.40 >= 196.40)", "BACKFILL_21_12"),
@@ -41,33 +18,41 @@ trades_21 = [
     ("2026-12-21 10:48:00", "2026-12-21 10:50:00", "NIFTY22DEC2625750PE", "PE", "65", "183.40", "169.85", "-880.75", "SL Hit (169.85 <= 170.56)", "BACKFILL_21_12"),
 ]
 
+rows = []
+seen = set()
+
+if os.path.exists(FILE):
+    shutil.copy2(FILE, BACKUP)
+    with open(BACKUP, "r", encoding="utf-8", errors="replace", newline="") as f:
+        for row in csv.reader(f):
+            if not row or row[0] == "entry_time":
+                continue
+            if len(row) == 10 and "2026-12-14" in row[1]:
+                entry_t, exit_t, sym, side, qty, ep, xp, pnl, reason, mode = row
+                ep_f, xp_f = float(ep), float(xp)
+                pnl_pct = round(((xp_f - ep_f) / ep_f) * 100.0, 2) if ep_f else 0.0
+                row = [entry_t, exit_t, exit_t[:10], sym, side, qty, ep, xp, pnl, str(pnl_pct), reason, mode, "CLOSED", "LEGACY_MIGRATED"]
+            else:
+                row = (row + [""] * 14)[:14]
+            key = (row[0].strip(), row[1].strip(), row[3].strip())
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+
+added = 0
 for en, ex, sym, side, qty, ep, xp, pnl, reason, note in trades_21:
+    key = (en.strip(), ex.strip(), sym.strip())
+    if key in seen:
+        continue
+    seen.add(key)
     ep_f, xp_f = float(ep), float(xp)
     pnl_pct = round(((xp_f - ep_f) / ep_f) * 100.0, 2) if ep_f else 0.0
-    fixed_rows.append([en, ex, ex[:10], sym, side, qty, ep, xp, pnl, str(pnl_pct), reason, "PAPER", "CLOSED", note])
+    rows.append([en, ex, ex[:10], sym, side, qty, ep, xp, pnl, str(pnl_pct), reason, "PAPER", "CLOSED", note])
+    added += 1
 
 with open(FILE, "w", encoding="utf-8", newline="") as f:
-    writer = csv.writer(f)
-    writer.writerow(COLS_14)
-    writer.writerows(fixed_rows)
+    w = csv.writer(f)
+    w.writerow(COLS_14)
+    w.writerows(rows)
 
-print(f"Done. Total rows: {len(fixed_rows)}")
-
-entry_time,exit_time,date,symbol,side,qty,entry_price,exit_price,pnl,pnl_pct,exit_reason,mode,status,notes
-2026-12-14 10:23:00,2026-12-14 10:40:38,2026-12-14,NIFTY15DEC2625850CE,CE,65,134.95,133.15,-117.0,-1.33,Breakeven SL Hit (133.15 <= 134.95),PAPER,CLOSED,LEGACY_MIGRATED
-2026-12-14 12:15:56,2026-12-14 12:25:17,2026-12-14,NIFTY15DEC2625900PE,PE,65,156.35,144.0,-802.75,-7.89,SL Hit (144.00 <= 144.62),PAPER,CLOSED,LEGACY_MIGRATED
-2026-12-15 10:36:03,2026-12-15 10:39:09,2026-12-15,NIFTY15DEC2626000PE,PE,65,181.35,162.3,-1238.25,-10.5,SL Hit (162.30 <= 167.75),PAPER,CLOSED,
-2026-12-15 11:30:27,2026-12-15 11:39:07,2026-12-15,NIFTY15DEC2625750CE,CE,65,154.5,154.15,-22.75,-0.23,Breakeven SL Hit (154.15 <= 155.27),PAPER,CLOSED,
-2026-12-15 12:20:16,2026-12-15 12:27:08,2026-12-15,NIFTY15DEC2625750CE,CE,65,164.1,197.95,2200.25,20.63,Target Hit (197.95 >= 190.36),PAPER,CLOSED,
-2026-12-15 12:41:11,2026-12-15 12:41:48,2026-12-15,NIFTY15DEC2625800CE,CE,65,145.5,129.35,-1049.75,-11.1,SL Hit (129.35 <= 134.59),PAPER,CLOSED,
-2026-12-16 10:00:11,2026-12-16 10:03:16,2026-12-16,NIFTY22DEC2625900PE,PE,65,249.55,232.2,-1127.75,-6.95,SL Hit (232.20 <= 234.17),PAPER,CLOSED,
-2026-12-16 10:15:20,2026-12-16 10:17:31,2026-12-16,NIFTY22DEC2625900PE,PE,65,251.6,233.25,-1192.75,-7.29,SL Hit (233.25 <= 236.22),PAPER,CLOSED,
-2026-12-17 14:31:40,2026-12-17 14:56:35,2026-12-17,NIFTY22DEC2625500CE,CE,65,255.8,239.75,-1043.25,-6.27,SL Hit (239.75 <= 240.42),PAPER,CLOSED,
-2026-12-18 09:45:54,2026-12-18 09:47:15,2026-12-18,NIFTY22DEC2625700PE,PE,65,205.9,189.2,-1085.5,-8.11,SL Hit (189.20 <= 190.52),PAPER,CLOSED,
-2026-12-18 10:32:11,2026-12-18 10:41:34,2026-12-18,NIFTY22DEC2625500CE,CE,65,241.2,262.15,1361.75,8.69,Profit Lock Hit (262.15 <= 264.28),PAPER,CLOSED,
-2026-12-18 10:55:53,2026-12-18 11:05:18,2026-12-18,NIFTY22DEC2625550CE,CE,65,240.05,281.3,2681.25,17.18,Target Hit (281.30 >= 278.51),PAPER,CLOSED,
-2026-12-18 11:18:22,2026-12-18 11:35:54,2026-12-18,NIFTY22DEC2625600CE,CE,65,231.3,215.85,-1004.25,-6.68,SL Hit (215.85 <= 215.92),PAPER,CLOSED,
-2026-12-21 09:45:00,2026-12-21 09:54:00,2026-12-21,NIFTY22DEC2625750PE,PE,65,174.5,158.45,-1043.25,-9.2,SL Hit (158.45 <= 162.28),PAPER,CLOSED,BACKFILL_21_12
-2026-12-21 10:06:00,2026-12-21 10:13:00,2026-12-21,NIFTY22DEC2625750PE,PE,65,182.7,196.4,890.5,7.5,Profit Lock Hit (196.40 >= 196.40),PAPER,CLOSED,BACKFILL_21_12
-2026-12-21 10:25:00,2026-12-21 10:29:00,2026-12-21,NIFTY22DEC2625700PE,PE,65,168.5,153.05,-1004.25,-9.17,SL Hit (153.05 <= 156.70),PAPER,CLOSED,BACKFILL_21_12
-2026-12-21 10:48:00,2026-12-21 10:50:00,2026-12-21,NIFTY22DEC2625750PE,PE,65,183.4,169.85,-880.75,-7.39,SL Hit (169.85 <= 170.56),PAPER,CLOSED,BACKFILL_21_12
+print(f"Done. Added: {added}, Total rows: {len(rows)}")
