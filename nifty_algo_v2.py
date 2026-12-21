@@ -1242,12 +1242,11 @@ def run_algo():
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
-        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
-        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
-        if USE_FIXED_INR_TARGETS
-        else f"SL: -{SL_PCT*100:.1f}% | Lock: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | "
-        f"Target: +{TARGET_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
-    )
+    f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
+    f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+    if USE_FIXED_INR_TARGETS
+    else f"SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: {MAX_HOLD_MINUTES}m"
+)
 
     send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
