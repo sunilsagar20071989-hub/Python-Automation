@@ -1194,7 +1194,7 @@ def _send_4pm_eod_summary(
 
     eod_summary_state["last_sent_key"] = send_key
     eod_summary_state["4pm_sent"] = session_date
-    send_telegram(msg)
+    _v2_send_telegram(msg)
 
     if not msg:
         total_rows = 0
