@@ -1167,6 +1167,7 @@ def _send_4pm_eod_summary(
     rejected_count: int,
     trades_today: int,
     day_pnl: float,
+    force_send: bool = False,
 ):
     today_str = now.strftime("%Y-%m-%d")
     session_date = (
@@ -1174,24 +1175,33 @@ def _send_4pm_eod_summary(
         if now.hour < 9
         else today_str
     )
-    if (now.hour, now.minute) < (16, 0):
+
+    if not force_send and (now.hour, now.minute) < (16, 0):
         return
-    if eod_summary_state.get("4pm_sent") == today_str:
+
+    send_key = f"eod:{session_date}"
+    if not force_send and eod_summary_state.get("last_sent_key") == send_key:
         return
 
     msg = ""
     try:
         from nifty_v2_books_and_summary import build_summary
-        built = build_summary(
+        msg = build_summary(
             target_date=session_date,
             orders_file=ORDERS_BOOK_FILE,
             trades_file=TRADES_BOOK_FILE,
             fallback_to_last_active=True,
         )
-        if isinstance(built, str) and built.strip():
-            msg = built.strip()
     except Exception as exc:
-        logger.warning(f"4PM build_summary fallback warning: {exc}")
+        msg = (
+            f"EOD Summary ({session_date}) | Fallback\n"
+            f"Trades: {trades_today} | Rejected: {rejected_count} | PnL: Rs {day_pnl:+.2f}\n"
+            f"Error: {exc}"
+        )
+
+    eod_summary_state["last_sent_key"] = send_key
+    eod_summary_state["4pm_sent"] = session_date
+    send_telegram(msg)
 
     if not msg:
         total_rows = 0
