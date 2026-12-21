@@ -1,8 +1,12 @@
 name: Nifty Algo V2
 
+concurrency:
+  group: nifty-algo-v2-singleton
+  cancel-in-progress: false
+
 on:
   schedule:
-    # 03:55 UTC = 09:25 IST (Mon-Fri) -> Covers 09:45 entry through market close within 360m cap
+    # 03:55 UTC = 09:25 IST (Mon-Fri)
     - cron: "55 3 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -24,7 +28,7 @@ on:
         default: "true"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   run-nifty-algo-v2:
@@ -86,16 +90,22 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path logs | Out-Null
 
-      - name: Restore latest logs, state & books artifact
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: nifty-v2-logs-*
-          merge-multiple: true
-          path: .
-
       - name: Run Nifty Algo V2
         run: python nifty_algo_v2.py
+
+      - name: Commit and push updated books & state
+        if: always()
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f algo_state_v2.json orders_book_v2.csv trades_book_v2.csv logs/oi_shadow_decisions.csv 2>$null
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Update Nifty V2 books & state [skip ci]"
+            git pull --rebase origin HEAD
+            git push
+          }
 
       - name: Upload logs, state & books
         if: always()
