@@ -1,154 +1,54 @@
 import csv
-import os
+import shutil
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
+FILE = "trades_book_v2.csv"
+BACKUP = "trades_book_v2.csv.bak"
 
-ORDERS_BOOK_FILE = "orders_book_v2.csv"
-TRADES_BOOK_FILE = "trades_book_v2.csv"
-
-ORDERS_BOOK_COLUMNS = [
-    "timestamp",
-    "date",
-    "symbol",
-    "side",
-    "action",
-    "price",
-    "qty",
-    "mode",
-    "status",
-    "reason",
-    "notes",
+COLS_14 = [
+    "entry_time", "exit_time", "date", "symbol", "side", "qty",
+    "entry_price", "exit_price", "pnl", "pnl_pct", "exit_reason",
+    "mode", "status", "notes",
 ]
 
-TRADES_BOOK_COLUMNS = [
-    "entry_time",
-    "exit_time",
-    "date",
-    "symbol",
-    "side",
-    "qty",
-    "entry_price",
-    "exit_price",
-    "pnl",
-    "pnl_pct",
-    "exit_reason",
-    "mode",
-    "status",
-    "notes",
+shutil.copy2(FILE, BACKUP)
+
+fixed_rows = []
+with open(BACKUP, "r", encoding="utf-8", errors="replace", newline="") as f:
+    reader = csv.reader(f)
+    for row in reader:
+        if not row or row[0] == "entry_time":
+            continue
+        # Legacy 9-col rows (2026-12-14): [entry, exit, sym, side, qty, ep, xp, pnl, reason, mode]
+        if len(row) == 10 and "2026-12-14" in row[1]:
+            entry_t, exit_t, sym, side, qty, ep, xp, pnl, reason, mode = row
+            ep_f, xp_f = float(ep), float(xp)
+            pnl_pct = round(((xp_f - ep_f) / ep_f) * 100.0, 2) if ep_f else 0.0
+            fixed_rows.append([
+                entry_t, exit_t, exit_t[:10], sym, side, qty, ep, xp, pnl,
+                str(pnl_pct), reason, mode, "CLOSED", "LEGACY_MIGRATED"
+            ])
+        else:
+            padded = (row + [""] * 14)[:14]
+            fixed_rows.append(padded)
+
+trades_21 = [
+    ("2026-12-21 09:45:00", "2026-12-21 09:54:00", "NIFTY22DEC2625750PE", "PE", "65", "174.50", "158.45", "-1043.25", "SL Hit (158.45 <= 162.28)", "BACKFILL_21_12"),
+    ("2026-12-21 10:06:00", "2026-12-21 10:13:00", "NIFTY22DEC2625750PE", "PE", "65", "182.70", "196.40", "890.50", "Profit Lock Hit (196.40 >= 196.40)", "BACKFILL_21_12"),
+    ("2026-12-21 10:25:00", "2026-12-21 10:29:00", "NIFTY22DEC2625700PE", "PE", "65", "168.50", "153.05", "-1004.25", "SL Hit (153.05 <= 156.70)", "BACKFILL_21_12"),
+    ("2026-12-21 10:48:00", "2026-12-21 10:50:00", "NIFTY22DEC2625750PE", "PE", "65", "183.40", "169.85", "-880.75", "SL Hit (169.85 <= 170.56)", "BACKFILL_21_12"),
 ]
 
+for en, ex, sym, side, qty, ep, xp, pnl, reason, note in trades_21:
+    ep_f, xp_f = float(ep), float(xp)
+    pnl_pct = round(((xp_f - ep_f) / ep_f) * 100.0, 2) if ep_f else 0.0
+    fixed_rows.append([en, ex, ex[:10], sym, side, qty, ep, xp, pnl, str(pnl_pct), reason, "PAPER", "CLOSED", note])
 
-def _ensure_csv_headers(file_path: str, columns: list[str]) -> None:
-    parent = os.path.dirname(file_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
-        with open(file_path, mode="w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=columns)
-            writer.writeheader()
+with open(FILE, "w", encoding="utf-8", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(COLS_14)
+    writer.writerows(fixed_rows)
 
-
-def _fmt_dt(dt: datetime | None, now_ist: datetime) -> str:
-    if dt is None:
-        return now_ist.strftime("%Y-%m-%d %H:%M:%S")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=IST)
-    else:
-        dt = dt.astimezone(IST)
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def record_order_book(
-    now: datetime,
-    symbol: str,
-    side: str,
-    action: str,
-    price: float,
-    qty: int,
-    status: str,
-    notes: str = "",
-    reason: str = "",
-    mode: str | None = None,
-    file_path: str = ORDERS_BOOK_FILE,
-) -> None:
-    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
-    _ensure_csv_headers(file_path, ORDERS_BOOK_COLUMNS)
-
-    resolved_mode = (mode or ("PAPER" if globals().get("PAPER_TRADING", True) else "LIVE")).strip().upper()
-    row = {
-        "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
-        "date": now_ist.strftime("%Y-%m-%d"),
-        "symbol": str(symbol).strip(),
-        "side": str(side).strip().upper(),
-        "action": str(action).strip().upper(),
-        "price": round(float(price), 2) if price is not None else 0.0,
-        "qty": int(qty),
-        "mode": resolved_mode,
-        "status": str(status).strip().upper(),
-        "reason": str(reason).strip(),
-        "notes": str(notes).strip(),
-    }
-
-    with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=ORDERS_BOOK_COLUMNS)
-        writer.writerow(row)
-
-
-def record_trade_book(
-    entry_time: datetime,
-    exit_time: datetime,
-    symbol: str,
-    side: str,
-    qty: int,
-    entry_price: float,
-    exit_price: float,
-    pnl: float,
-    exit_reason: str,
-    mode_tag: str = "PAPER",
-    status: str = "CLOSED",
-    notes: str = "",
-    file_path: str = TRADES_BOOK_FILE,
-) -> None:
-    exit_ist = exit_time.astimezone(IST) if exit_time.tzinfo else exit_time.replace(tzinfo=IST)
-    _ensure_csv_headers(file_path, TRADES_BOOK_COLUMNS)
-
-    ep = float(entry_price)
-    xp = float(exit_price)
-    pnl_pct = ((xp - ep) / ep * 100.0) if ep > 0 else 0.0
-    clean_mode = str(mode_tag).strip().upper()
-
-    row = {
-        "entry_time": _fmt_dt(entry_time, exit_ist),
-        "exit_time": _fmt_dt(exit_time, exit_ist),
-        "date": exit_ist.strftime("%Y-%m-%d"),
-        "symbol": str(symbol).strip(),
-        "side": str(side).strip().upper(),
-        "qty": int(qty),
-        "entry_price": round(ep, 2),
-        "exit_price": round(xp, 2),
-        "pnl": round(float(pnl), 2),
-        "pnl_pct": round(pnl_pct, 2),
-        "exit_reason": str(exit_reason).strip(),
-        "mode": clean_mode,
-        "status": str(status).strip().upper(),
-        "notes": str(notes).strip(),
-    }
-
-    with open(file_path, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=TRADES_BOOK_COLUMNS)
-        writer.writerow(row)
-2026-12-14 10:23:00,2026-12-14 10:40:38,NIFTY15DEC2625850CE,CE,65,134.95,133.15,-117.0,Breakeven SL Hit (133.15 <= 134.95),PAPER
-2026-12-14 12:15:56,2026-12-14 12:25:17,NIFTY15DEC2625900PE,PE,65,156.35,144.0,-802.75,SL Hit (144.00 <= 144.62),PAPER
-2026-12-15 10:36:03,2026-12-15 10:39:09,2026-12-15,NIFTY15DEC2626000PE,PE,65,181.35,162.3,-1238.25,-10.5,SL Hit (162.30 <= 167.75),PAPER,CLOSED,
-2026-12-15 11:30:27,2026-12-15 11:39:07,2026-12-15,NIFTY15DEC2625750CE,CE,65,154.5,154.15,-22.75,-0.23,Breakeven SL Hit (154.15 <= 155.27),PAPER,CLOSED,
-2026-12-15 12:20:16,2026-12-15 12:27:08,2026-12-15,NIFTY15DEC2625750CE,CE,65,164.1,197.95,2200.25,20.63,Target Hit (197.95 >= 190.36),PAPER,CLOSED,
-2026-12-15 12:41:11,2026-12-15 12:41:48,2026-12-15,NIFTY15DEC2625800CE,CE,65,145.5,129.35,-1049.75,-11.1,SL Hit (129.35 <= 134.59),PAPER,CLOSED,
-2026-12-16 10:00:11,2026-12-16 10:03:16,2026-12-16,NIFTY22DEC2625900PE,PE,65,249.55,232.2,-1127.75,-6.95,SL Hit (232.20 <= 234.17),PAPER,CLOSED,
-2026-12-16 10:15:20,2026-12-16 10:17:31,2026-12-16,NIFTY22DEC2625900PE,PE,65,251.6,233.25,-1192.75,-7.29,SL Hit (233.25 <= 236.22),PAPER,CLOSED,
-2026-12-17 14:31:40,2026-12-17 14:56:35,2026-12-17,NIFTY22DEC2625500CE,CE,65,255.8,239.75,-1043.25,-6.27,SL Hit (239.75 <= 240.42),PAPER,CLOSED,
-2026-12-18 09:45:54,2026-12-18 09:47:15,2026-12-18,NIFTY22DEC2625700PE,PE,65,205.9,189.2,-1085.5,-8.11,SL Hit (189.20 <= 190.52),PAPER,CLOSED,
-2026-12-18 10:32:11,2026-12-18 10:41:34,2026-12-18,NIFTY22DEC2625500CE,CE,65,241.2,262.15,1361.75,8.69,Profit Lock Hit (262.15 <= 264.28),PAPER,CLOSED,
-2026-12-18 10:55:53,2026-12-18 11:05:18,2026-12-18,NIFTY22DEC2625550CE,CE,65,240.05,281.3,2681.25,17.18,Target Hit (281.30 >= 278.51),PAPER,CLOSED,
-2026-12-18 11:18:22,2026-12-18 11:35:54,2026-12-18,NIFTY22DEC2625600CE,CE,65,231.3,215.85,-1004.25,-6.68,SL Hit (215.85 <= 215.92),PAPER,CLOSED,
+print(f"Done. Total rows: {len(fixed_rows)}")
