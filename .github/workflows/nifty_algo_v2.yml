@@ -86,6 +86,14 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path logs | Out-Null
 
+      - name: Restore latest logs, state & books artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nifty-v2-logs-*
+          merge-multiple: true
+          path: .
+
       - name: Run Nifty Algo V2
         run: python nifty_algo_v2.py
 
