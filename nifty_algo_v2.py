@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 import atexit
 import csv
+import hashlib
 import html
 import json
 import logging
@@ -53,23 +54,6 @@ def _get_env_clean(*names: str, default: str = "") -> str:
     return default
 
 
-_TOKEN = _get_env_clean("TELEGRAM_BOT_TOKEN")
-_CHAT_ID = _get_env_clean("TELEGRAM_CHAT_ID")
-
-print(f"V2_TOP_LEVEL_HIT | token_len={len(_TOKEN)} | chat_id={_CHAT_ID}", flush=True)
-if _TOKEN and _CHAT_ID:
-    try:
-        _r = requests.post(
-            f"https://api.telegram.org/bot{_TOKEN}/sendMessage",
-            data={"chat_id": _CHAT_ID, "text": "V2_TOP_LEVEL_HIT: nifty_algo_v2.py (P2) started"},
-            timeout=15,
-        )
-        print(f"V2_TG_STATUS | HTTP {_r.status_code} | {_r.text}", flush=True)
-    except Exception as _exc:
-        print(f"V2_TG_ERROR | {_exc}", flush=True)
-else:
-    print("V2_TG_SKIPPED | Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
-
 IST = pytz.timezone("Asia/Kolkata")
 
 # =====================================================================
@@ -81,8 +65,9 @@ MPIN = _get_env_clean("SMARTAPI_MPIN", "SMARTAPI_PIN", "ANGEL_MPIN", "MPIN", def
 _RAW_TOTP = _get_env_clean("SMARTAPI_TOTP_SECRET", "ANGEL_TOTP_SECRET", "TOTP_SECRET", default="YOUR_TOTP_SECRET")
 TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 
-TELEGRAM_BOT_TOKEN = _TOKEN
-TELEGRAM_CHAT_ID = _CHAT_ID
+TELEGRAM_BOT_TOKEN = _get_env_clean("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = _get_env_clean("TELEGRAM_CHAT_ID")
+SEND_STARTUP_PING = _get_env_clean("SEND_STARTUP_PING", default="false").lower() == "true"
 
 PAPER_TRADING = _get_env_clean("PAPER_TRADING", default="true").lower() == "true"
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True
@@ -101,6 +86,12 @@ COOLDOWN_MINUTES = 12
 
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
+
+TRADES_BOOK_COLUMNS = [
+    "entry_time", "exit_time", "date", "symbol", "side", "qty",
+    "entry_price", "exit_price", "pnl", "pnl_pct", "exit_reason",
+    "mode", "status", "notes",
+]
 
 # Nifty Option Buyer Settings (CE & PE ITM Only)
 NIFTY_SPOT_TOKEN = "99926000"
@@ -290,6 +281,8 @@ def _fallback_is_after_eod_cutoff(now_ist: datetime | None = None) -> bool:
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
 
+_TG_SEEN_HASHES: dict[str, float] = {}
+
 
 def _format_tg_html(msg: str) -> str:
     lines = msg.splitlines()
@@ -301,19 +294,32 @@ def _format_tg_html(msg: str) -> str:
     return "\n".join(formatted)
 
 
-def send_tg(msg: str):
+def send_tg(msg: str, dedup_sec: float = 90.0):
     logger.info(msg.replace("\n", " | "))
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not msg:
+        return
+    digest = hashlib.sha256(msg.encode("utf-8")).hexdigest()[:16]
+    now_mono = time.monotonic()
+    if dedup_sec > 0 and (now_mono - _TG_SEEN_HASHES.get(digest, -1e9)) < dedup_sec:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     html_msg = _format_tg_html(msg)
     chunks = [html_msg[i : i + 3500] for i in range(0, len(html_msg), 3500)] or [""]
+    sent_any = False
     for chunk in chunks:
         try:
             r = SESSION.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"}, timeout=10)
             r.raise_for_status()
+            sent_any = True
         except requests.RequestException as exc:
             logger.error(f"Telegram send error: {exc}")
+    if sent_any:
+        _TG_SEEN_HASHES[digest] = now_mono
+
+
+print(f"V2_TOP_LEVEL_HIT | token_len={len(TELEGRAM_BOT_TOKEN)} | chat_id={TELEGRAM_CHAT_ID}", flush=True)
+if SEND_STARTUP_PING and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+    send_tg("V2_TOP_LEVEL_HIT: nifty_algo_v2.py (P2) started", dedup_sec=30.0)
 
 
 try:
@@ -330,14 +336,20 @@ try:
         _v2_is_after_eod_cutoff = _fallback_is_after_eod_cutoff
 
     _v2_init_books()
+    _V2_EXIT_SENT = False
 
     def _v2_on_exit() -> None:
+        global _V2_EXIT_SENT
+        if _V2_EXIT_SENT:
+            return
         try:
             _msg = _v2_build_summary()
             print(_msg, flush=True)
             now_ist = datetime.now(IST)
-            if _v2_is_after_eod_cutoff(now_ist):
+            # Only send via exit hook if EOD summary wasn't already sent in-process
+            if _v2_is_after_eod_cutoff(now_ist) and os.getenv("DISABLE_EXIT_EOD_TG", "1") != "1":
                 _v2_send_telegram(_msg)
+                _V2_EXIT_SENT = True
         except Exception as _ex_err:
             print(f"[V2_EXIT_SUMMARY_ERR] {_ex_err}", flush=True)
 
@@ -345,60 +357,60 @@ try:
 except Exception as _v2_mod_err:
     print(f"[V2_BOOKS_MOD_WARN] {_v2_mod_err}", flush=True)
 
-    def record_order_book(now_ist, symbol, side, action, price, qty, status, notes=""):
-        exists = os.path.exists(ORDERS_BOOK_FILE)
+    def record_order_book(now_ist, symbol, side, action, price, qty, status, notes="", mode="PAPER", reason=""):
+        exists = os.path.exists(ORDERS_BOOK_FILE) and os.path.getsize(ORDERS_BOOK_FILE) > 0
         row = {
             "timestamp": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": now_ist.strftime("%Y-%m-%d"),
             "symbol": symbol,
             "side": side,
             "action": action,
             "price": price,
             "qty": qty,
+            "mode": mode,
             "status": status,
+            "reason": reason,
             "notes": str(notes).replace("\n", " ").replace(",", ";"),
         }
         pd.DataFrame([row]).to_csv(
-            ORDERS_BOOK_FILE,
-            mode="a",
-            header=not exists,
-            index=False,
-            quoting=csv.QUOTE_MINIMAL,
-            lineterminator="\n",
+            ORDERS_BOOK_FILE, mode="a", header=not exists, index=False, lineterminator="\n"
         )
 
-    def record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag):
-        exists = os.path.exists(TRADES_BOOK_FILE)
+    def record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag="PAPER", status="CLOSED", notes=""):
+        exists = os.path.exists(TRADES_BOOK_FILE) and os.path.getsize(TRADES_BOOK_FILE) > 0
+        ep = float(entry_price)
+        xp = float(exit_price)
+        pnl_pct = round(((xp - ep) / ep) * 100.0, 2) if ep > 0 else 0.0
         row = {
             "entry_time": entry_time.strftime("%Y-%m-%d %H:%M:%S"),
             "exit_time": exit_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": exit_time.strftime("%Y-%m-%d"),
             "symbol": symbol,
             "side": side,
             "qty": qty,
-            "entry_price": entry_price,
-            "exit_price": exit_price,
+            "entry_price": ep,
+            "exit_price": xp,
             "pnl": round(float(pnl), 2),
+            "pnl_pct": pnl_pct,
             "exit_reason": str(exit_reason).replace("\n", " ").replace(",", ";"),
             "mode": mode_tag,
+            "status": status,
+            "notes": str(notes).replace("\n", " ").replace(",", ";"),
         }
-        pd.DataFrame([row]).to_csv(
-            TRADES_BOOK_FILE,
-            mode="a",
-            header=not exists,
-            index=False,
-            quoting=csv.QUOTE_MINIMAL,
-            lineterminator="\n",
+        pd.DataFrame([row], columns=TRADES_BOOK_COLUMNS).to_csv(
+            TRADES_BOOK_FILE, mode="a", header=not exists, index=False, lineterminator="\n"
         )
 
 
 def log_v2_order(now_ist: datetime, symbol: str, side: str, action: str, price: float, qty: int, status: str, notes: str = ""):
     mode = "PAPER" if PAPER_TRADING else "LIVE"
     full_notes = f"[{mode}] {notes}".strip() if notes else f"[{mode}]"
-    record_order_book(now_ist, symbol, side, action, price, qty, status, full_notes)
+    record_order_book(now_ist, symbol, side, action, price, qty, status, full_notes, mode=mode)
 
 
 def log_v2_trade(entry_time: datetime, exit_time: datetime, symbol: str, side: str, qty: int, entry_price: float, exit_price: float, pnl: float, exit_reason: str):
     mode_tag = "PAPER" if PAPER_TRADING else "LIVE"
-    record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag)
+    record_trade_book(entry_time, exit_time, symbol, side, qty, entry_price, exit_price, pnl, exit_reason, mode_tag=mode_tag)
 
 
 # =====================================================================
@@ -486,7 +498,7 @@ def load_nifty_options_master() -> pd.DataFrame:
     nifty_df = df[(df["name"] == "NIFTY") & (df["instrumenttype"] == "OPTIDX")].copy()
     nifty_df["strike"] = pd.to_numeric(nifty_df["strike"], errors="coerce")
     nifty_df["expiry_dt"] = pd.to_datetime(nifty_df["expiry"], format="%d%b%Y", errors="coerce")
-    today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    today_start = pd.Timestamp(datetime.now(IST).date())
     return nifty_df[nifty_df["expiry_dt"] >= today_start].sort_values("expiry_dt")
 
 
@@ -508,8 +520,8 @@ def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5
     df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["timestamp"] = pd.to_datetime(df["timestamp"])
-    return df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    return df.dropna(subset=["timestamp", "close"]).sort_values("timestamp").reset_index(drop=True)
 
 
 def send_previous_day_summary(client: SmartConnect):
@@ -666,53 +678,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     valid_exp = nifty_df.dropna(subset=["expiry_dt"])
     if valid_exp.empty:
         return None
-    nearest_exp = valid_exp["expiry_dt"].iloc[0]
-    exp_df = valid_exp[
-        (valid_exp["expiry_dt"] == nearest_exp)
-        & (valid_exp["symbol"].astype(str).str.endswith(suffix))
-    ].copy()
-    if exp_df.empty:
-        return None
-
-    raw_strikes = pd.to_numeric(exp_df["strike"], errors="coerce").dropna()
-    if raw_strikes.empty:
-        return None
-
-    scale = 100.0 if raw_strikes.median() > spot * 10 else 1.0
-    exp_df["strike_pts"] = exp_df["strike"] / scale
-
-    if side == "CE":
-        itm_df = exp_df[
-            (exp_df["strike_pts"] <= spot - ITM_MIN_OFFSET)
-            & (exp_df["strike_pts"] >= spot - ITM_MAX_OFFSET)
-        ].copy()
-        ideal_strike = round((spot - ITM_PREFERRED_OFFSET) / 50) * 50
-    else:
-        itm_df = exp_df[
-            (exp_df["strike_pts"] >= spot + ITM_MIN_OFFSET)
-            & (exp_df["strike_pts"] <= spot + ITM_MAX_OFFSET)
-        ].copy()
-        ideal_strike = round((spot + ITM_PREFERRED_OFFSET) / 50) * 50
-
-    if itm_df.empty:
-        return None
-
-    itm_df["dist_from_ideal"] = (itm_df["strike_pts"] - ideal_strike).abs()
-    best_row = itm_df.sort_values(["dist_from_ideal", "strike_pts"]).iloc[0]
-    chosen_st = int(round(float(best_row["strike_pts"])))
-
-    itm_depth = (spot - chosen_st) if side == "CE" else (chosen_st - spot)
-    is_itm = (chosen_st < spot) if side == "CE" else (chosen_st > spot)
-    if not is_itm or not (ITM_MIN_OFFSET <= itm_depth <= ITM_MAX_OFFSET):
-        return None
-
-    row = best_row.to_dict()
-    row["chosen_strike"] = chosen_st
-    row["itm_depth_pts"] = round(itm_depth, 1)
-    row["is_itm"] = True
-    row["target_delta"] = TARGET_DELTA
-    return row
-    
+        
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
 # =====================================================================
@@ -738,6 +704,11 @@ def _is_finite_num(val) -> bool:
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out.dropna(subset=["close"]).reset_index(drop=True)
+
     out["ema_9"] = out["close"].ewm(span=EMA_FAST, adjust=False).mean()
     out["ema_21"] = out["close"].ewm(span=EMA_SLOW, adjust=False).mean()
     out["ema_50"] = out["close"].ewm(span=50, adjust=False).mean()
@@ -770,6 +741,8 @@ def get_macro_context_15m(df_15m: pd.DataFrame) -> dict:
     if df_15m is None or df_15m.empty or len(df_15m) < 25:
         return {"trend": "NEUTRAL"}
     ind_15m = add_indicators(df_15m)
+    if len(ind_15m) < 25:
+        return {"trend": "NEUTRAL"}
     idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(ind_15m) >= 3) else -1
     row = ind_15m.iloc[idx]
     ema9 = float(row["ema_9"])
@@ -853,8 +826,11 @@ def evaluate_entry_conditions(
         return None, "Insufficient candle history"
     if (now_ist.hour, now_ist.minute) >= _NO_NEW_ENTRY_HM:
         return None, f"Past new-entry cutoff ({_NO_NEW_ENTRY_HM[0]:02d}:{_NO_NEW_ENTRY_HM[1]:02d} IST)"
-    if not (_is_finite_num(vix) and VIX_MIN <= float(vix) <= VIX_MAX):
-        return None, f"VIX {vix:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
+    if not _is_finite_num(vix):
+        return None, "VIX unavailable (non-finite)"
+    vix_val = float(vix)
+    if not (VIX_MIN <= vix_val <= VIX_MAX):
+        return None, f"VIX {vix_val:.2f} outside [{VIX_MIN}, {VIX_MAX}]"
 
     macro_ctx = get_macro_context_15m(df_15m)
     macro_15m = macro_ctx.get("trend", "NEUTRAL")
@@ -1096,7 +1072,13 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
         try:
             resp = safe_api_call(client.placeOrder, order_payload)
             resp_str = str(resp).lower()
-            is_rejected = (isinstance(resp, dict) and not resp.get("status", True)) or any(
+            order_id = None
+            if isinstance(resp, dict):
+                order_id = (resp.get("data") or {}).get("orderid") or resp.get("orderid")
+            elif isinstance(resp, str) and resp.strip():
+                order_id = resp.strip()
+
+            is_rejected = (isinstance(resp, dict) and resp.get("status") is False) or (not order_id) or any(
                 k in resp_str for k in ("reject", "insufficient", "margin", "fund")
             )
             if is_rejected:
@@ -1169,7 +1151,7 @@ def _send_4pm_eod_summary(
     day_pnl: float,
     force_send: bool = False,
 ):
-    now_ist = now.astimezone(IST) if now.tzinfo else IST.localize(now)
+    now_ist = now.astimezone(IST) if getattr(now, "tzinfo", None) else IST.localize(now)
     session_date = (now_ist.date() - timedelta(days=1)).strftime("%Y-%m-%d")
     today_str = now_ist.strftime("%Y-%m-%d")
     send_key = f"eod:{session_date}"
@@ -1224,48 +1206,9 @@ def _send_4pm_eod_summary(
             f"Session Day PnL: Rs {safe_pnl:+.2f}"
         )
 
-    # Sirf ek sender use karo (yahan send_tg; _v2_send_telegram duplicate bhej raha tha)
+    # Single sender path to eliminate duplicate EOD alerts
     send_tg(msg)
     eod_summary_state["last_sent_key"] = send_key
-    eod_summary_state["4pm_sent"] = session_date
-    _v2_send_telegram(msg)
-
-    if not msg:
-        total_rows = 0
-        open_rows = 0
-        closed_rows = 0
-        csv_rejected_rows = 0
-        try:
-            if os.path.exists(ORDERS_BOOK_FILE):
-                df = _read_orders_safe_for_eod(ORDERS_BOOK_FILE)
-                if not df.empty:
-                    total_rows = len(df)
-                    if "status" in df.columns:
-                        s_series = df["status"].astype(str)
-                        csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
-                        open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
-                        closed_rows = int(
-                            s_series.str.contains(
-                                "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF",
-                                case=False,
-                                na=False,
-                            ).sum()
-                        )
-        except Exception as exc:
-            logger.warning(f"4PM summary CSV read warning: {exc}")
-
-        final_rejected = max(rejected_count, csv_rejected_rows)
-        safe_pnl = float(day_pnl) if _is_finite_num(day_pnl) else 0.0
-        msg = (
-            f"4:00 PM EOD Summary ({today_str})\n"
-            f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
-            f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
-            f"Rejected Orders: {final_rejected}\n"
-            f"Session Day PnL: Rs {safe_pnl:+.2f}"
-        )
-
-    send_tg(msg)
-    eod_summary_state["last_sent_key"] = f"eod:{session_date}"
     eod_summary_state["4pm_sent"] = session_date
 
 
@@ -1299,11 +1242,12 @@ def run_algo():
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
-    f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
-    f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
-    if USE_FIXED_INR_TARGETS
-    else f"SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: {MAX_HOLD_MINUTES}m"
-)
+        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
+        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+        if USE_FIXED_INR_TARGETS
+        else f"SL: -{SL_PCT*100:.1f}% | Lock: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | "
+        f"Target: +{TARGET_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+    )
 
     send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
@@ -1349,7 +1293,7 @@ def run_algo():
     while True:
         now = datetime.now(IST)
         send_scheduled_brief_if_due(client, now, sent_brief_tags)
-        _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl)
+        _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl, force_send=False)
 
         m_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
         m_close = now.replace(hour=MARKET_CLOSE_TIME[0], minute=MARKET_CLOSE_TIME[1], second=0, microsecond=0)
@@ -1360,7 +1304,7 @@ def run_algo():
 
         is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
         if is_closed:
-            _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl)
+            _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl, force_send=False)
             save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
             if EXIT_AFTER_MARKET_CLOSE and trade is None:
                 exit_msg = (
