@@ -1231,7 +1231,8 @@ def _send_4pm_eod_summary(
         )
 
     send_tg(msg)
-    eod_summary_state["4pm_sent"] = today_str
+    eod_summary_state["last_sent_key"] = f"eod:{session_date}"
+    eod_summary_state["4pm_sent"] = session_date
 
 
 def _serialize_open_trade(trade: ActiveOptionTrade | None) -> dict | None:
