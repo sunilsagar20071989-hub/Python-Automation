@@ -1167,12 +1167,13 @@ def _send_4pm_eod_summary(
     rejected_count: int,
     trades_today: int,
     day_pnl: float,
-    force_send: bool = True,
+    force_send: bool = False,
 ):
-    prev_day = (now.date() - timedelta(days=1)).strftime("%Y-%m-%d")
-    session_date = prev_day
-
+    now_ist = now.astimezone(IST) if now.tzinfo else IST.localize(now)
+    session_date = (now_ist.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = now_ist.strftime("%Y-%m-%d")
     send_key = f"eod:{session_date}"
+
     if not force_send and eod_summary_state.get("last_sent_key") == send_key:
         return
 
@@ -1184,7 +1185,7 @@ def _send_4pm_eod_summary(
             orders_file=ORDERS_BOOK_FILE,
             trades_file=TRADES_BOOK_FILE,
             fallback_to_last_active=True,
-        )
+        ) or ""
     except Exception as exc:
         msg = (
             f"EOD Summary ({session_date}) | Fallback\n"
@@ -1192,6 +1193,39 @@ def _send_4pm_eod_summary(
             f"Error: {exc}"
         )
 
+    if not msg.strip():
+        total_rows = open_rows = closed_rows = csv_rejected_rows = 0
+        try:
+            if os.path.exists(ORDERS_BOOK_FILE):
+                df = _read_orders_safe_for_eod(ORDERS_BOOK_FILE)
+                if not df.empty:
+                    total_rows = len(df)
+                    if "status" in df.columns:
+                        s_series = df["status"].astype(str)
+                        csv_rejected_rows = int(s_series.str.contains("REJECT", case=False, na=False).sum())
+                        open_rows = int(s_series.str.contains("OPEN", case=False, na=False).sum())
+                        closed_rows = int(
+                            s_series.str.contains(
+                                "CLOSED|COMPLETE|EXIT|RECORDED|TARGET|SL|SQ_OFF",
+                                case=False,
+                                na=False,
+                            ).sum()
+                        )
+        except Exception as exc:
+            logger.warning(f"4PM summary CSV read warning: {exc}")
+
+        final_rejected = max(rejected_count, csv_rejected_rows)
+        safe_pnl = float(day_pnl) if _is_finite_num(day_pnl) else 0.0
+        msg = (
+            f"4:00 PM EOD Summary ({today_str})\n"
+            f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
+            f"Completed/Closed Rows: {closed_rows} | Total Order Rows: {total_rows}\n"
+            f"Rejected Orders: {final_rejected}\n"
+            f"Session Day PnL: Rs {safe_pnl:+.2f}"
+        )
+
+    # Sirf ek sender use karo (yahan send_tg; _v2_send_telegram duplicate bhej raha tha)
+    send_tg(msg)
     eod_summary_state["last_sent_key"] = send_key
     eod_summary_state["4pm_sent"] = session_date
     _v2_send_telegram(msg)
