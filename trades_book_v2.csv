@@ -56,3 +56,4 @@ with open(FILE, "w", encoding="utf-8", newline="") as f:
     w.writerows(rows)
 
 print(f"Done. Added: {added}, Total rows: {len(rows)}")
+2026-12-22 10:06:33,2026-12-22 10:10:59,2026-12-22,NIFTY22DEC2625550PE,PE,65,131.2,119.4,-767.0,SL Hit (119.40 <= 122.02),PAPER
