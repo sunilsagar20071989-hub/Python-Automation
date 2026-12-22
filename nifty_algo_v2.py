@@ -346,7 +346,6 @@ try:
             _msg = _v2_build_summary()
             print(_msg, flush=True)
             now_ist = datetime.now(IST)
-            # Only send via exit hook if EOD summary wasn't already sent in-process
             if _v2_is_after_eod_cutoff(now_ist) and os.getenv("DISABLE_EXIT_EOD_TG", "1") != "1":
                 _v2_send_telegram(_msg)
                 _V2_EXIT_SENT = True
@@ -496,6 +495,8 @@ def load_nifty_options_master() -> pd.DataFrame:
     resp.raise_for_status()
     df = pd.DataFrame(resp.json())
     nifty_df = df[(df["name"] == "NIFTY") & (df["instrumenttype"] == "OPTIDX")].copy()
+    if "symbol" not in nifty_df.columns and "tradingsymbol" in nifty_df.columns:
+        nifty_df["symbol"] = nifty_df["tradingsymbol"]
     nifty_df["strike"] = pd.to_numeric(nifty_df["strike"], errors="coerce")
     nifty_df["expiry_dt"] = pd.to_datetime(nifty_df["expiry"], format="%d%b%Y", errors="coerce")
     today_start = pd.Timestamp(datetime.now(IST).date())
@@ -667,18 +668,94 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
 
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
-    if nifty_df is None or nifty_df.empty or spot <= 0:
+    if nifty_df is None or nifty_df.empty or spot is None or not math.isfinite(float(spot)) or float(spot) <= 0:
         return None
 
-    side = side.upper()
-    if side not in ("CE", "PE"):
+    spot_val = float(spot)
+    side_norm = str(side).upper().strip()
+    if side_norm not in ("CE", "PE"):
         return None
 
-    suffix = "CE" if side == "CE" else "PE"
-    valid_exp = nifty_df.dropna(subset=["expiry_dt"])
+    if "expiry_dt" not in nifty_df.columns or "strike" not in nifty_df.columns:
+        return None
+
+    sym_col = "symbol" if "symbol" in nifty_df.columns else ("tradingsymbol" if "tradingsymbol" in nifty_df.columns else None)
+    if sym_col is None:
+        return None
+
+    valid_exp = nifty_df.dropna(subset=["expiry_dt", "strike"]).copy()
     if valid_exp.empty:
         return None
-        
+
+    valid_exp["strike_num"] = pd.to_numeric(valid_exp["strike"], errors="coerce")
+    valid_exp = valid_exp.dropna(subset=["strike_num"])
+    valid_exp = valid_exp[valid_exp["strike_num"] > 0]
+    if valid_exp.empty:
+        return None
+
+    median_strike = float(valid_exp["strike_num"].median())
+    scale = 100.0 if median_strike > spot_val * 10.0 else 1.0
+    valid_exp["strike_pts"] = valid_exp["strike_num"] / scale
+
+    sym_series = valid_exp[sym_col].astype(str).str.upper().str.strip()
+    if "optiontype" in valid_exp.columns:
+        opt_series = valid_exp["optiontype"].astype(str).str.upper().str.strip()
+        side_mask = (opt_series == side_norm) | sym_series.str.endswith(side_norm)
+    else:
+        side_mask = sym_series.str.endswith(side_norm)
+
+    valid_exp = valid_exp[side_mask].copy()
+    if valid_exp.empty:
+        return None
+
+    min_off = float(ITM_MIN_OFFSET)
+    max_off = float(ITM_MAX_OFFSET)
+    pref_off = float(ITM_PREFERRED_OFFSET)
+
+    if side_norm == "CE":
+        ideal_strike = round((spot_val - pref_off) / 50.0) * 50.0
+    else:
+        ideal_strike = round((spot_val + pref_off) / 50.0) * 50.0
+
+    expiries = sorted(valid_exp["expiry_dt"].unique())
+    for exp_dt in expiries:
+        exp_df = valid_exp[valid_exp["expiry_dt"] == exp_dt]
+        if exp_df.empty:
+            continue
+
+        if side_norm == "CE":
+            itm_df = exp_df[
+                (exp_df["strike_pts"] <= spot_val - min_off)
+                & (exp_df["strike_pts"] >= spot_val - max_off)
+            ].copy()
+        else:
+            itm_df = exp_df[
+                (exp_df["strike_pts"] >= spot_val + min_off)
+                & (exp_df["strike_pts"] <= spot_val + max_off)
+            ].copy()
+
+        if itm_df.empty:
+            continue
+
+        itm_df["dist_from_ideal"] = (itm_df["strike_pts"] - ideal_strike).abs()
+        best_row = itm_df.sort_values(["dist_from_ideal", "strike_pts"]).iloc[0]
+        chosen_st = int(round(float(best_row["strike_pts"])))
+        itm_depth = (spot_val - chosen_st) if side_norm == "CE" else (chosen_st - spot_val)
+
+        if not (min_off <= itm_depth <= max_off):
+            continue
+
+        row = best_row.to_dict()
+        if "symbol" not in row and sym_col in row:
+            row["symbol"] = row[sym_col]
+        row["chosen_strike"] = chosen_st
+        row["itm_depth_pts"] = round(float(itm_depth), 1)
+        row["is_itm"] = True
+        row["target_delta"] = TARGET_DELTA
+        return row
+
+    return None 
+    
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
 # =====================================================================
