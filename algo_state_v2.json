@@ -1,21 +1,10 @@
 {
   "date": "2026-12-22",
-  "updated_at": "2026-12-22 10:36:22",
-  "trades_today": 2,
-  "consec_wins": 0,
-  "consec_losses": 1,
-  "day_pnl": -767.0,
-  "halted_reason": null,
-  "open_position": {
-    "symbol": "NIFTY22DEC2625550PE",
-    "token": "58601",
-    "side": "PE",
-    "entry_price": 131.35,
-    "qty": 65,
-    "mode_tag": "PAPER_EXECUTED_NO_FUNDS",
-    "entry_time": "2026-12-22T10:36:22.749031+05:30",
-    "sl_price": 122.16,
-    "target_price": 152.37,
-    "profit_locked": false
-  }
+  "updated_at": "2026-12-22 15:25:31",
+  "trades_today": 4,
+  "consec_wins": 2,
+  "consec_losses": 0,
+  "day_pnl": 1881.75,
+  "halted_reason": "Max 4 daily trades reached",
+  "open_position": null
 }
