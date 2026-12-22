@@ -1026,6 +1026,85 @@ def evaluate_entry_conditions(
     return None, f"Scan | Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f}"
 
 
+# CHANGED: EMA pullback + next-candle confirmation + candle high/low SL mapping
+REQUIRE_NEXT_CANDLE_EMA_CONFIRM = True
+EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
+MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
+
+
+def evaluate_ema_pullback_confirmation(
+    df_sig: pd.DataFrame,
+    side: str,
+    ema9: float,
+    ema21: float,
+    state: dict,
+    trade_date: str,
+) -> tuple[bool, str, float | None]:
+    """
+    - Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
+    - Trade #2, #3, #4+ on side: pullback near 21 EMA -> next-candle break confirmation.
+    - Candle SL reference:
+        * PE: touch candle HIGH
+        * CE: touch candle LOW
+    """
+    if not REQUIRE_NEXT_CANDLE_EMA_CONFIRM:
+        return True, "EMA_CONFIRM_OFF", None
+
+    if df_sig is None or len(df_sig) < 3:
+        return False, "Insufficient candles for EMA confirmation", None
+
+    if state.get("date") != trade_date:
+        state.clear()
+        state["date"] = trade_date
+        state["CE"] = {"trades": 0, "pending": None}
+        state["PE"] = {"trades": 0, "pending": None}
+
+    side_key = side.upper()
+    s_state = state[side_key]
+    if s_state["trades"] >= MAX_EMA_PULLBACK_TRADES_PER_SIDE:
+        return False, f"{side_key} max {MAX_EMA_PULLBACK_TRADES_PER_SIDE} EMA pullback trades reached", None
+
+    touch_idx = -3 if USE_CLOSED_SIGNAL_CANDLE else -2
+    conf_idx = -2 if USE_CLOSED_SIGNAL_CANDLE else -1
+
+    touch_c = df_sig.iloc[touch_idx]
+    conf_c = df_sig.iloc[conf_idx]
+
+    t_high = float(touch_c["high"])
+    t_low = float(touch_c["low"])
+    c_high = float(conf_c["high"])
+    c_low = float(conf_c["low"])
+    c_close = float(conf_c["close"])
+
+    stage = s_state["trades"] + 1
+    target_ema = ema9 if stage == 1 else ema21
+    ema_label = "9EMA" if stage == 1 else "21EMA"
+
+    near_ema = (t_low <= target_ema + EMA_TOUCH_TOL_PTS) and (t_high >= target_ema - EMA_TOUCH_TOL_PTS)
+
+    if side_key == "PE":
+        if near_ema:
+            s_state["pending"] = {"stage": stage, "ema": ema_label, "level_low": t_low, "sl_high": t_high}
+        pending = s_state.get("pending")
+        if pending and (c_low < pending["level_low"] or c_close < pending["level_low"]):
+            sl_lvl = pending["sl_high"]
+            s_state["pending"] = None
+            return True, f"PE #{pending['stage']} {pending['ema']} confirmed (SL high={sl_lvl:.2f})", sl_lvl
+        return False, f"Waiting PE #{stage} {ema_label} next-candle break", None
+
+    if side_key == "CE":
+        if near_ema:
+            s_state["pending"] = {"stage": stage, "ema": ema_label, "level_high": t_high, "sl_low": t_low}
+        pending = s_state.get("pending")
+        if pending and (c_high > pending["level_high"] or c_close > pending["level_high"]):
+            sl_lvl = pending["sl_low"]
+            s_state["pending"] = None
+            return True, f"CE #{pending['stage']} {pending['ema']} confirmed (SL low={sl_lvl:.2f})", sl_lvl
+        return False, f"Waiting CE #{stage} {ema_label} next-candle break", None
+
+    return False, "Invalid side", None
+
+
 # =====================================================================
 # 5. POSITION, EXIT ENGINE & ORDER SUBMISSION
 # =====================================================================
@@ -1063,7 +1142,7 @@ class ActiveOptionTrade:
         self.breakeven_moved = False
         self.lock_alert_pending = False
         self.peak_price = float(self.entry_price)
-        self.peak_pnl = 0.0  # CHANGED: track peak INR PnL for lock guard
+        self.peak_pnl = 0.0
         self.peak_pct = 0.0
 
     def unrealized_pnl(self, ltp: float) -> float:
@@ -1351,8 +1430,10 @@ def run_algo():
     saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = None
     last_trade_dt: datetime | None = None
-    last_sl_symbol: str | None = None  # CHANGED: track last SL symbol for same-strike cooldown
-    last_sl_time: datetime | None = None  # CHANGED: track last SL time for same-strike cooldown
+    last_sl_symbol: str | None = None
+    last_sl_time: datetime | None = None
+    ema_pullback_state: dict = {}  # CHANGED: per-day EMA pullback + confirmation tracker
+    last_candle_sl_ref: float | None = None  # CHANGED: latest spot candle SL reference
     cb_cooldown_until: datetime | None = None
     trades_today = int(saved_state.get("trades_today", 0) or 0)
     rejected_count = 0
@@ -1437,7 +1518,7 @@ def run_algo():
                     pnl = trade.unrealized_pnl(ltp)
                     day_pnl = round(day_pnl + (pnl if _is_finite_num(pnl) else 0.0), 2)
 
-                    if "SL Hit" in exit_reason:  # CHANGED: record SL symbol & time for cooldown
+                    if "SL Hit" in exit_reason:
                         last_sl_symbol = trade.symbol
                         last_sl_time = now
 
@@ -1523,8 +1604,24 @@ def run_algo():
                     last_status = reason
 
                     if side in ("CE", "PE"):
-                        sig_idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(df_sig) >= 2) else -1
-                        spot = float(df_sig.iloc[sig_idx]["close"])
+                        ind_sig = add_indicators(df_sig)
+                        sig_idx = -2 if (USE_CLOSED_SIGNAL_CANDLE and len(ind_sig) >= 2) else -1
+                        sig_row = ind_sig.iloc[sig_idx]
+                        spot = float(sig_row["close"])
+                        ema9_sig = float(sig_row["ema_9"])
+                        ema21_sig = float(sig_row["ema_21"])
+
+                        day_key = now.strftime("%Y-%m-%d")
+                        ok_pb, pb_reason, candle_sl_lvl = evaluate_ema_pullback_confirmation(
+                            df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key
+                        )
+                        if not ok_pb:
+                            last_status = pb_reason
+                            logger.info(last_status)
+                            time.sleep(SCAN_INTERVAL_SEC)
+                            continue
+                        last_candle_sl_ref = candle_sl_lvl
+                        reason = f"{reason} | {pb_reason}"
 
                         pcr_ok, oi_info = (
                             check_oi_and_pcr(client, side, spot=spot)
@@ -1560,7 +1657,7 @@ def run_algo():
                             else:
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
-                                same_sl_rem = (  # CHANGED: block same-strike re-entry after SL within cooldown
+                                same_sl_rem = (
                                     (SAME_STRIKE_COOLDOWN_MIN * 60.0 - (now - last_sl_time).total_seconds()) / 60.0
                                     if (last_sl_time is not None and last_sl_symbol == sym)
                                     else 0.0
@@ -1585,6 +1682,12 @@ def run_algo():
                                     client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
                                 )
                                 if accepted:
+                                    ema_pullback_state.setdefault(
+                                        day_key,
+                                        {"CE": {"trades": 0, "pending": None}, "PE": {"trades": 0, "pending": None}},
+                                    )
+                                    ema_pullback_state[day_key][side]["trades"] += 1
+
                                     trade = ActiveOptionTrade(
                                         sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
                                     )
@@ -1596,9 +1699,10 @@ def run_algo():
                                         f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
                                         f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
                                     )
+                                    candle_sl_str = f" | CandleSL:{last_candle_sl_ref:.2f}" if last_candle_sl_ref is not None else ""
                                     send_tg(
                                         f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                        f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
+                                        f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}{candle_sl_str}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
                                         f"{level_summary}\n"
                                         f"{reason} | {oi_info}"
                                     )
