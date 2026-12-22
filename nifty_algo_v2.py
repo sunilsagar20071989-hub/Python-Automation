@@ -74,15 +74,15 @@ LOG_TRADE_EVEN_WITHOUT_FUNDS = True
 TRACK_REJECTED_IN_TRADES_BOOK = False
 USE_CLOSED_SIGNAL_CANDLE = True
 USE_OI_PCR_REJECTION = True
-REJECT_ON_OC_FALLBACK = True  # CHANGED: fail-closed on fallback/stale OC
-OI_SHADOW_ONLY = False  # CHANGED: enforce live OC rejection instead of shadow-only
+REJECT_ON_OC_FALLBACK = True
+OI_SHADOW_ONLY = False
 OC_MAX_AGE_SEC = float(_get_env_clean("OC_MAX_AGE_SEC", default="180.0"))
 OI_SHADOW_LOG_FILE = _get_env_clean("OI_SHADOW_LOG_FILE", default="logs/oi_shadow_decisions.csv")
 ALGO_STATE_FILE = _get_env_clean("ALGO_STATE_FILE", default="algo_state_v2.json")
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
 EXIT_AFTER_MARKET_CLOSE = True
-COOLDOWN_MINUTES = 20  # CHANGED: 12 -> 20 min same-strike cooldown
+COOLDOWN_MINUTES = 20
 SAME_STRIKE_COOLDOWN_MIN = COOLDOWN_MINUTES
 
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
@@ -126,7 +126,7 @@ SIGNAL_TIMEFRAME = "FIVE_MINUTE"
 # Indicator & Market Filters (Regime-Adjusted RSI/ROC + EMA Merge Block)
 EMA_FAST = 9
 EMA_SLOW = 21
-EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))  # CHANGED: stricter flat-EMA guard
+EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))
 EMA_CLUSTER_RATIO = 0.75
 ALLOW_FRESH_CROSS_ON_MERGE = False
 STRICT_RSI_ROC_GATES = _get_env_clean("STRICT_RSI_ROC_GATES", default="true").lower() == "true"
@@ -168,7 +168,7 @@ PCR_PE_MAX = 1.30
 USE_FIXED_INR_TARGETS = True
 MAX_LOSS_INR = 1000.0
 PROFIT_LOCK_INR = 1500.0
-PROFIT_LOCK_MIN_PEAK_INR = 1500.0  # CHANGED: require peak >= 1500 before profit-lock activates
+PROFIT_LOCK_MIN_PEAK_INR = 1500.0
 MAX_TARGET_INR = 2500.0
 PROFIT_LOCK_BUFFER_INR = 0.0
 
@@ -185,6 +185,11 @@ MAX_CONSECUTIVE_LOSSES = 2
 MAX_CONSECUTIVE_WINS = 3
 FULL_DAY_HALT_ON_CB = False
 CB_COOLDOWN_MINUTES = 30
+
+# Sequential EMA Pullback Confirmation Constants (1st: 9 EMA, 2nd+: 21 EMA)
+REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_clean("REQUIRE_NEXT_CANDLE_EMA_CONFIRM", default="true").lower() == "true"
+EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
+MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
 
 
 def get_rsi_roc_thresholds(regime: str = "TREND_STRONG") -> dict:
@@ -627,7 +632,7 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
         if spot is not None and spot > 0:
             cfg = OIFilterConfig(
                 max_data_age_sec=OC_MAX_AGE_SEC,
-                shadow_only=False,  # CHANGED: fail-closed enforcement
+                shadow_only=False,
                 fail_closed=True,
             )
             decision = evaluate_oi_rejection(
@@ -1041,11 +1046,11 @@ def evaluate_ema_pullback_confirmation(
     trade_date: str,
 ) -> tuple[bool, str, float | None]:
     """
-    - Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
-    - Trade #2, #3, #4+ on side: pullback near 21 EMA -> next-candle break confirmation.
-    - Candle SL reference:
-        * PE: touch candle HIGH
-        * CE: touch candle LOW
+- Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
+- Trade #2, #3, #4+ on side: pullback near 21 EMA -> next-candle break confirmation.
+- Candle SL reference:
+  - PE: touch candle HIGH (entry on next-candle LOW break)
+  - CE: touch candle LOW (entry on next-candle HIGH break)
     """
     if not REQUIRE_NEXT_CANDLE_EMA_CONFIRM:
         return True, "EMA_CONFIRM_OFF", None
@@ -1053,14 +1058,19 @@ def evaluate_ema_pullback_confirmation(
     if df_sig is None or len(df_sig) < 3:
         return False, "Insufficient candles for EMA confirmation", None
 
-    if state.get("date") != trade_date:
-        state.clear()
-        state["date"] = trade_date
-        state["CE"] = {"trades": 0, "pending": None}
-        state["PE"] = {"trades": 0, "pending": None}
-
     side_key = side.upper()
-    s_state = state[side_key]
+    if side_key not in ("CE", "PE"):
+        return False, "Invalid side", None
+
+    # CHANGED: keep per-date dict compatible with Part 3 state hooks
+    day_state = state.setdefault(
+        trade_date,
+        {
+            "CE": {"trades": 0, "pending": None},
+            "PE": {"trades": 0, "pending": None},
+        },
+    )
+    s_state = day_state.setdefault(side_key, {"trades": 0, "pending": None})
     if s_state["trades"] >= MAX_EMA_PULLBACK_TRADES_PER_SIDE:
         return False, f"{side_key} max {MAX_EMA_PULLBACK_TRADES_PER_SIDE} EMA pullback trades reached", None
 
@@ -1432,8 +1442,13 @@ def run_algo():
     last_trade_dt: datetime | None = None
     last_sl_symbol: str | None = None
     last_sl_time: datetime | None = None
-    ema_pullback_state: dict = {}  # CHANGED: per-day EMA pullback + confirmation tracker
-    last_candle_sl_ref: float | None = None  # CHANGED: latest spot candle SL reference
+    ema_pullback_state: dict = {
+        today_init_str: {
+            "CE": {"trades": 0, "pending": None},
+            "PE": {"trades": 0, "pending": None},
+        }
+    }
+    last_candle_sl_ref: float | None = None
     cb_cooldown_until: datetime | None = None
     trades_today = int(saved_state.get("trades_today", 0) or 0)
     rejected_count = 0
@@ -1448,6 +1463,12 @@ def run_algo():
 
     while True:
         now = datetime.now(IST)
+        day_key = now.strftime("%Y-%m-%d")
+        ema_pullback_state.setdefault(
+            day_key,
+            {"CE": {"trades": 0, "pending": None}, "PE": {"trades": 0, "pending": None}},
+        )
+
         send_scheduled_brief_if_due(client, now, sent_brief_tags)
         _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl, force_send=False)
 
@@ -1611,7 +1632,6 @@ def run_algo():
                         ema9_sig = float(sig_row["ema_9"])
                         ema21_sig = float(sig_row["ema_21"])
 
-                        day_key = now.strftime("%Y-%m-%d")
                         ok_pb, pb_reason, candle_sl_lvl = evaluate_ema_pullback_confirmation(
                             df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key
                         )
@@ -1682,11 +1702,8 @@ def run_algo():
                                     client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
                                 )
                                 if accepted:
-                                    ema_pullback_state.setdefault(
-                                        day_key,
-                                        {"CE": {"trades": 0, "pending": None}, "PE": {"trades": 0, "pending": None}},
-                                    )
                                     ema_pullback_state[day_key][side]["trades"] += 1
+                                    ema_pullback_state[day_key][side]["pending"] = None
 
                                     trade = ActiveOptionTrade(
                                         sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
