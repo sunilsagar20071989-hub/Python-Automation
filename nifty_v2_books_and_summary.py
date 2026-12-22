@@ -60,19 +60,30 @@ def _to_int(val, default: int = 0) -> int:
     return int(f) if math.isfinite(f) else default
 
 
+def _is_valid_day_str(d: str) -> bool:
+    return (
+        isinstance(d, str)
+        and len(d) == 10
+        and d[4] == "-"
+        and d[7] == "-"
+        and d.replace("-", "").isdigit()
+    )
+
+
 def _normalize_day_str(val: str | None) -> str:
     if not val:
         return ""
     s = str(val).strip()
     dt = pd.to_datetime(s, format="mixed", errors="coerce")
     if pd.notna(dt):
-        return dt.strftime("%Y-%m-%d")
-    return s
+        out = dt.strftime("%Y-%m-%d")
+        return out if _is_valid_day_str(out) else ""
+    return ""
 
 
 def _normalize_day_series(series: pd.Series) -> pd.Series:
     dt = pd.to_datetime(series, format="mixed", errors="coerce")
-    return dt.dt.strftime("%Y-%m-%d").fillna(series.astype(str).str.strip())
+    return dt.dt.strftime("%Y-%m-%d").fillna("")
 
 
 def is_after_eod_cutoff(now: datetime | None = None, cutoff_hm: tuple[int, int] = (15, 25)) -> bool:
@@ -237,7 +248,7 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
     with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
         first_line = f.readline().strip()
 
-    has_header = first_line.startswith("timestamp,")
+    has_header = first_line.lower().startswith("timestamp,")
     raw_rows: list[dict] = []
 
     with open(file_path, mode="r", encoding="utf-8", errors="replace") as f:
@@ -249,7 +260,9 @@ def _read_orders_normalized(file_path: str = ORDERS_BOOK_FILE) -> pd.DataFrame:
                 continue
             ts_str = str(parts[0]).strip()
             dt_parsed = pd.to_datetime(ts_str, format="mixed", errors="coerce")
-            date_str = dt_parsed.strftime("%Y-%m-%d") if pd.notna(dt_parsed) else ts_str[:10]
+            if pd.isna(dt_parsed):
+                continue
+            date_str = dt_parsed.strftime("%Y-%m-%d")
 
             if len(parts) >= 11:
                 raw_rows.append({
@@ -295,12 +308,13 @@ def load_orders_book(
         return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
     if target_date:
         target_norm = _normalize_day_str(target_date)
+        if not target_norm:
+            return pd.DataFrame(columns=ORDERS_BOOK_COLUMNS)
         df = df[_normalize_day_series(df["date"]) == target_norm]
     return df.reset_index(drop=True)
 
 
 def compute_session_pnl_from_orders(df_day: pd.DataFrame) -> tuple[float, int, list[str]]:
-    """BUY aur SELL_EXIT pairs se realized PnL nikaalta hai (partial fills supported)."""
     if df_day is None or df_day.empty:
         return 0.0, 0, []
 
@@ -351,7 +365,7 @@ def build_summary(
     fallback_to_last_active: bool = True,
 ) -> str:
     now_ist = datetime.now(IST)
-    requested_day = _normalize_day_str(target_date or now_ist.strftime("%Y-%m-%d"))
+    requested_day = _normalize_day_str(target_date) or now_ist.strftime("%Y-%m-%d")
     df_all_orders = load_orders_book(target_date=None, file_path=orders_file)
 
     effective_day = requested_day
@@ -369,13 +383,13 @@ def build_summary(
         valid_dates: list[str] = []
         if not df_all_orders.empty and "date" in df_all_orders.columns:
             valid_dates.extend(
-                d for d in _normalize_day_series(df_all_orders["date"]).dropna().tolist() if d
+                d for d in _normalize_day_series(df_all_orders["date"]).tolist() if _is_valid_day_str(d)
             )
         if not t_df.empty:
             date_col = "date" if "date" in t_df.columns else ("exit_time" if "exit_time" in t_df.columns else None)
             if date_col:
                 valid_dates.extend(
-                    d for d in _normalize_day_series(t_df[date_col]).dropna().tolist() if d
+                    d for d in _normalize_day_series(t_df[date_col]).tolist() if _is_valid_day_str(d)
                 )
         valid_dates = sorted(set(valid_dates))
         if valid_dates:
@@ -400,7 +414,7 @@ def build_summary(
                 has_day_trades_file_rows = True
                 trades_pnl = round(float(pd.to_numeric(t_day_df["pnl"], errors="coerce").fillna(0.0).sum()), 2)
 
-    if df_day.empty:
+    if df_day.empty and not has_day_trades_file_rows:
         day_label = f"{requested_day} (No Data)"
         return (
             f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
@@ -411,16 +425,16 @@ def build_summary(
             f"Day PnL: Rs 0.00 | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
         )
 
-    status_series = df_day["status"].astype(str).str.upper()
-    action_series = df_day["action"].astype(str).str.upper()
+    status_series = df_day["status"].astype(str).str.upper() if not df_day.empty else pd.Series(dtype=str)
+    action_series = df_day["action"].astype(str).str.upper() if not df_day.empty else pd.Series(dtype=str)
 
-    rejected_day = int(status_series.str.contains("REJECT", na=False).sum())
-    paper_trades_day = int(action_series.eq("BUY").sum())
-    completed_trades_day = int(action_series.str.contains("EXIT|SELL", na=False).sum())
+    rejected_day = int(status_series.str.contains("REJECT", na=False).sum()) if not status_series.empty else 0
+    paper_trades_day = int(action_series.eq("BUY").sum()) if not action_series.empty else 0
+    completed_trades_day = int(action_series.str.contains("EXIT|SELL", na=False).sum()) if not action_series.empty else 0
 
     fifo_pnl, fifo_closed, _ = compute_session_pnl_from_orders(df_day)
     day_pnl = trades_pnl if has_day_trades_file_rows else fifo_pnl
-    completed_trades_day = max(completed_trades_day, fifo_closed)
+    completed_trades_day = max(completed_trades_day, fifo_closed, int(len(t_day_df)))
 
     day_label = f"{effective_day} (Last Active)" if showing_fallback else effective_day
     return (
