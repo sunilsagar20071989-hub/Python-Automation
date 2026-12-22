@@ -163,13 +163,12 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
-# Risk / Profit Lock / Target (Locked to 7% SL / 16% Target on Premium)
-SL_PCT = 0.070
-TARGET_PCT = 0.160
-BREAKEVEN_TRIGGER_PCT = 0.070
-BREAKEVEN_BUFFER_PCT = 0.005
-COUNT_BE_AS_LOSS = False
-EXIT_ON_MACRO_FLIP = True
+# Risk / Profit Lock / Target (Locked to Fixed INR: -1000 / +1500 / +2500)
+USE_FIXED_INR_TARGETS = True
+MAX_LOSS_INR = 1000.0
+PROFIT_LOCK_INR = 1500.0
+MAX_TARGET_INR = 2500.0
+PROFIT_LOCK_BUFFER_INR = 0.0
 
 SL_PCT = 0.070
 TARGET_PCT = 0.160
@@ -755,7 +754,7 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
         row["target_delta"] = TARGET_DELTA
         return row
 
-    return None 
+    return None
     
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
@@ -1051,10 +1050,10 @@ class ActiveOptionTrade:
         self.mode_tag = mode_tag
         self.entry_time = entry_time or datetime.now(IST)
 
-        loss_pts = self.entry_price * SL_PCT
-        lock_pts = self.entry_price * BREAKEVEN_TRIGGER_PCT
-        locked_sl_pts = self.entry_price * (BREAKEVEN_TRIGGER_PCT + BREAKEVEN_BUFFER_PCT)
-        target_pts = self.entry_price * TARGET_PCT
+        loss_pts = MAX_LOSS_INR / self.qty
+        lock_pts = PROFIT_LOCK_INR / self.qty
+        locked_sl_pts = (PROFIT_LOCK_INR + PROFIT_LOCK_BUFFER_INR) / self.qty
+        target_pts = MAX_TARGET_INR / self.qty
 
         self.initial_sl_price = round(max(0.05, self.entry_price - loss_pts), 2)
         self.sl_price = self.initial_sl_price
@@ -1316,8 +1315,8 @@ def run_algo():
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
-        f"SL: -{SL_PCT*100:.1f}% | Lock: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | "
-        f"Target: +{TARGET_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
+        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
     send_tg(
@@ -1400,10 +1399,10 @@ def run_algo():
 
                 if trade.lock_alert_pending:
                     trade.lock_alert_pending = False
-                    lock_pct_label = f"+{BREAKEVEN_TRIGGER_PCT*100:.1f}%"
+                    lock_inr_label = f"Rs +{PROFIT_LOCK_INR:.0f}"
                     try:
                         send_tg(
-                            f"PROFIT LOCK SET ({lock_pct_label}) | {trade.symbol} SL locked at {trade.sl_price:.2f} "
+                            f"PROFIT LOCK SET ({lock_inr_label}) | {trade.symbol} SL locked at {trade.sl_price:.2f} "
                             f"(Target: {trade.target_price:.2f} | LTP: {ltp:.2f})"
                         )
                     except Exception as tg_exc:
@@ -1566,9 +1565,9 @@ def run_algo():
                                     trades_today += 1
                                     save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
                                     level_summary = (
-                                        f"SL: {trade.sl_price:.2f} (-{SL_PCT*100:.1f}%) | "
-                                        f"Lock@{trade.lock_trigger_price:.2f} (+{BREAKEVEN_TRIGGER_PCT*100:.1f}%) | "
-                                        f"Target: {trade.target_price:.2f} (+{TARGET_PCT*100:.1f}%)"
+                                        f"SL: {trade.sl_price:.2f} (-Rs {MAX_LOSS_INR:.0f}) | "
+                                        f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
+                                        f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
                                     )
                                     send_tg(
                                         f"ENTRY ({side}) {sym} [{status_tag}]\n"
