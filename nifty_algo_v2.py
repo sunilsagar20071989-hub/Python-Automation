@@ -1169,10 +1169,10 @@ def _send_4pm_eod_summary(
             fallback_to_last_active=True,
         ) or ""
     except Exception as exc:
+        logger.exception(f"EOD build_summary error: {exc}")
         msg = (
             f"EOD Summary ({session_date}) | Fallback\n"
-            f"Trades: {trades_today} | Rejected: {rejected_count} | PnL: Rs {day_pnl:+.2f}\n"
-            f"Error: {exc}"
+            f"Trades: {trades_today} | Rejected: {rejected_count} | PnL: Rs {day_pnl:+.2f}"
         )
 
     if not msg.strip():
@@ -1235,6 +1235,8 @@ def run_algo():
     today_init_str = start_now.strftime("%Y-%m-%d")
     sent_brief_tags: set[str] = set()
     eod_summary_state: dict[str, str] = {}
+    no_contract_last_alert: dict[str, float] = {}
+    no_contract_cooldown_sec = 600.0
 
     no_new_entry_hm = NO_NEW_ENTRY_TIME
     hard_sq_off_hm = HARD_SQUARE_OFF_TIME
@@ -1242,11 +1244,12 @@ def run_algo():
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
     risk_line = (
-    f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
-    f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
-    if USE_FIXED_INR_TARGETS
-    else f"SL: Rs -1000 | Lock: Rs +1500 | Target: Rs +2500 | Timeout: {MAX_HOLD_MINUTES}m"
-)
+        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
+        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+        if USE_FIXED_INR_TARGETS
+        else f"SL: -{SL_PCT*100:.1f}% | Lock: +{BREAKEVEN_TRIGGER_PCT*100:.1f}% | "
+        f"Target: +{TARGET_PCT*100:.1f}% | Timeout: {MAX_HOLD_MINUTES}m"
+    )
 
     send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
@@ -1471,7 +1474,12 @@ def run_algo():
                                     status="REJECTED_NO_CONTRACT",
                                     notes=f"Spot:{spot:.1f} | ITM_Depth:{itm_depth:.1f} | {reason}"
                                 )
-                                send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
+                                spot_bucket = int(round(spot / 50.0) * 50)
+                                nc_key = f"{side}:{spot_bucket}"
+                                now_mono = time.monotonic()
+                                if (now_mono - no_contract_last_alert.get(nc_key, -1e9)) >= no_contract_cooldown_sec:
+                                    no_contract_last_alert[nc_key] = now_mono
+                                    send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
                             else:
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
