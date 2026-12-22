@@ -74,15 +74,16 @@ LOG_TRADE_EVEN_WITHOUT_FUNDS = True
 TRACK_REJECTED_IN_TRADES_BOOK = False
 USE_CLOSED_SIGNAL_CANDLE = True
 USE_OI_PCR_REJECTION = True
-REJECT_ON_OC_FALLBACK = _get_env_clean("REJECT_ON_OC_FALLBACK", default="true").lower() == "true"
-OI_SHADOW_ONLY = _get_env_clean("OI_SHADOW_ONLY", default="true").lower() == "true"
+REJECT_ON_OC_FALLBACK = True  # CHANGED: fail-closed on fallback/stale OC
+OI_SHADOW_ONLY = False  # CHANGED: enforce live OC rejection instead of shadow-only
 OC_MAX_AGE_SEC = float(_get_env_clean("OC_MAX_AGE_SEC", default="180.0"))
 OI_SHADOW_LOG_FILE = _get_env_clean("OI_SHADOW_LOG_FILE", default="logs/oi_shadow_decisions.csv")
 ALGO_STATE_FILE = _get_env_clean("ALGO_STATE_FILE", default="algo_state_v2.json")
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
 EXIT_AFTER_MARKET_CLOSE = True
-COOLDOWN_MINUTES = 12
+COOLDOWN_MINUTES = 20  # CHANGED: 12 -> 20 min same-strike cooldown
+SAME_STRIKE_COOLDOWN_MIN = COOLDOWN_MINUTES
 
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
@@ -125,7 +126,7 @@ SIGNAL_TIMEFRAME = "FIVE_MINUTE"
 # Indicator & Market Filters (Regime-Adjusted RSI/ROC + EMA Merge Block)
 EMA_FAST = 9
 EMA_SLOW = 21
-EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="8.0"))
+EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))  # CHANGED: stricter flat-EMA guard
 EMA_CLUSTER_RATIO = 0.75
 ALLOW_FRESH_CROSS_ON_MERGE = False
 STRICT_RSI_ROC_GATES = _get_env_clean("STRICT_RSI_ROC_GATES", default="true").lower() == "true"
@@ -167,6 +168,7 @@ PCR_PE_MAX = 1.30
 USE_FIXED_INR_TARGETS = True
 MAX_LOSS_INR = 1000.0
 PROFIT_LOCK_INR = 1500.0
+PROFIT_LOCK_MIN_PEAK_INR = 1500.0  # CHANGED: require peak >= 1500 before profit-lock activates
 MAX_TARGET_INR = 2500.0
 PROFIT_LOCK_BUFFER_INR = 0.0
 
@@ -625,8 +627,8 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
         if spot is not None and spot > 0:
             cfg = OIFilterConfig(
                 max_data_age_sec=OC_MAX_AGE_SEC,
-                shadow_only=OI_SHADOW_ONLY,
-                fail_closed=REJECT_ON_OC_FALLBACK,
+                shadow_only=False,  # CHANGED: fail-closed enforcement
+                fail_closed=True,
             )
             decision = evaluate_oi_rejection(
                 side=side,
@@ -637,8 +639,6 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
                 cfg=cfg,
                 log_csv=Path(OI_SHADOW_LOG_FILE),
             )
-            if decision.shadow_blocked:
-                return True, f"SHADOW_OI_REJECT:{'|'.join(decision.reasons)}"
             if not decision.allowed:
                 return False, f"OI_REJECT:{'|'.join(decision.reasons)}"
             pcr_str = f"{decision.pcr:.2f}" if decision.pcr is not None else "NA"
@@ -654,17 +654,15 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
             if side == "CE" and pcr < PCR_CE_MIN:
                 msg = f"PCR {pcr:.2f} < {PCR_CE_MIN} blocks CE"
                 _append_shadow_oi_log(now_ist, side, "BLOCK_CE", msg)
-                return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
+                return False, msg
             if side == "PE" and pcr > PCR_PE_MAX:
                 msg = f"PCR {pcr:.2f} > {PCR_PE_MAX} blocks PE"
                 _append_shadow_oi_log(now_ist, side, "BLOCK_PE", msg)
-                return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
+                return False, msg
             return True, f"PCR:{pcr:.2f} (CE_OI:{int(ce_oi)}, PE_OI:{int(pe_oi)})"
 
     _append_shadow_oi_log(now_ist, side, "FALLBACK", "OC_EMPTY_OR_STALE")
-    if REJECT_ON_OC_FALLBACK and not OI_SHADOW_ONLY:
-        return False, "REJECTED_OI_PCR:Fallback_Blocked"
-    return True, "PCR/OI:Fallback_OK(SHADOW)"
+    return False, "REJECTED_OI_PCR:Fallback_Blocked"
 
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
@@ -1065,6 +1063,7 @@ class ActiveOptionTrade:
         self.breakeven_moved = False
         self.lock_alert_pending = False
         self.peak_price = float(self.entry_price)
+        self.peak_pnl = 0.0  # CHANGED: track peak INR PnL for lock guard
         self.peak_pct = 0.0
 
     def unrealized_pnl(self, ltp: float) -> float:
@@ -1074,11 +1073,15 @@ class ActiveOptionTrade:
         ltp = float(ltp)
         if ltp > self.peak_price:
             self.peak_price = ltp
+        cur_pnl = self.unrealized_pnl(ltp)
+        if cur_pnl > self.peak_pnl:
+            self.peak_pnl = cur_pnl
         if self.entry_price > 0:
             cur_pct = ((ltp - self.entry_price) / self.entry_price) * 100.0
             if cur_pct > self.peak_pct:
                 self.peak_pct = round(cur_pct, 2)
-        if not self.profit_locked and ltp >= self.lock_trigger_price:
+        min_lock_peak = globals().get("PROFIT_LOCK_MIN_PEAK_INR", PROFIT_LOCK_INR)
+        if not self.profit_locked and ltp >= self.lock_trigger_price and self.peak_pnl >= min_lock_peak:
             self.profit_locked = True
             self.breakeven_moved = True
             self.sl_price = self.locked_sl_price
@@ -1348,6 +1351,8 @@ def run_algo():
     saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = None
     last_trade_dt: datetime | None = None
+    last_sl_symbol: str | None = None  # CHANGED: track last SL symbol for same-strike cooldown
+    last_sl_time: datetime | None = None  # CHANGED: track last SL time for same-strike cooldown
     cb_cooldown_until: datetime | None = None
     trades_today = int(saved_state.get("trades_today", 0) or 0)
     rejected_count = 0
@@ -1431,6 +1436,10 @@ def run_algo():
                 if exit_reason:
                     pnl = trade.unrealized_pnl(ltp)
                     day_pnl = round(day_pnl + (pnl if _is_finite_num(pnl) else 0.0), 2)
+
+                    if "SL Hit" in exit_reason:  # CHANGED: record SL symbol & time for cooldown
+                        last_sl_symbol = trade.symbol
+                        last_sl_time = now
 
                     if outcome == "LOSS":
                         consec_losses += 1
@@ -1551,6 +1560,24 @@ def run_algo():
                             else:
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
+                                same_sl_rem = (  # CHANGED: block same-strike re-entry after SL within cooldown
+                                    (SAME_STRIKE_COOLDOWN_MIN * 60.0 - (now - last_sl_time).total_seconds()) / 60.0
+                                    if (last_sl_time is not None and last_sl_symbol == sym)
+                                    else 0.0
+                                )
+                                if same_sl_rem > 0:
+                                    rejected_count += 1
+                                    log_v2_order(
+                                        now, sym, side, "BUY", 0.0, trade_qty,
+                                        status="REJECTED_COOLDOWN",
+                                        notes=f"Same-strike SL cooldown ({same_sl_rem:.1f}m left) | {reason}"
+                                    )
+                                    last_status = f"Same-strike SL cooldown ({same_sl_rem:.1f}m left)"
+                                    save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, None)
+                                    logger.info(last_status)
+                                    time.sleep(SCAN_INTERVAL_SEC)
+                                    continue
+
                                 fallback_prem = 165.0 if side == "CE" else 160.0
                                 entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
 
