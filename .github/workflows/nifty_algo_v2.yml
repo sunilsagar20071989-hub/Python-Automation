@@ -105,6 +105,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           $targets = @(
             "algo_state_v2.json",
+            "algo_state_v2.json.eod_state.json",
             "orders_book_v2.csv",
             "trades_book_v2.csv",
             "logs/oi_shadow_decisions.csv"
@@ -127,6 +128,7 @@ jobs:
           path: |
             logs/oi_shadow_decisions.csv
             algo_state_v2.json
+            algo_state_v2.json.eod_state.json
             orders_book_v2.csv
             orders_book_v2.csv.quarantine.log
             trades_book_v2.csv
