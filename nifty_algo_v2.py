@@ -1668,8 +1668,7 @@ def run_algo():
     )
 
     logger.info(f"{startup_body.replace(chr(10), ' | ')} | {risk_line}")
-
-            _safe_send_tg(startup_body)
+    _safe_send_tg(startup_body)
 
     client: SmartConnect | None = None
     nifty_df = pd.DataFrame()
