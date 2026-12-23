@@ -152,7 +152,8 @@ def append_order_row(
     file_path: str = ORDERS_BOOK_FILE,
 ) -> dict:
     init_orders_book(file_path)
-    ts = (now or datetime.now(IST)).astimezone(IST)
+    base_dt = now or datetime.now(IST)
+    ts = base_dt.astimezone(IST) if getattr(base_dt, "tzinfo", None) else base_dt.replace(tzinfo=IST)
 
     row = {
         "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -375,7 +376,7 @@ def build_summary(
     t_df = pd.DataFrame()
     if os.path.exists(trades_file) and os.path.getsize(trades_file) > 0:
         try:
-            t_df = pd.read_csv(trades_file)
+            t_df = pd.read_csv(trades_file, on_bad_lines="skip")
         except Exception:
             t_df = pd.DataFrame()
 
@@ -428,9 +429,10 @@ def build_summary(
     status_series = df_day["status"].astype(str).str.upper() if not df_day.empty else pd.Series(dtype=str)
     action_series = df_day["action"].astype(str).str.upper() if not df_day.empty else pd.Series(dtype=str)
 
-    rejected_day = int(status_series.str.contains("REJECT", na=False).sum()) if not status_series.empty else 0
-    paper_trades_day = int(action_series.eq("BUY").sum()) if not action_series.empty else 0
-    completed_trades_day = int(action_series.str.contains("EXIT|SELL", na=False).sum()) if not action_series.empty else 0
+    rejected_mask = status_series.str.contains("REJECT", na=False) if not status_series.empty else pd.Series(dtype=bool)
+    rejected_day = int(rejected_mask.sum()) if not rejected_mask.empty else 0
+    paper_trades_day = int((action_series.eq("BUY") & (~rejected_mask)).sum()) if not action_series.empty else 0
+    completed_trades_day = int((action_series.str.contains("EXIT|SELL", na=False) & (~rejected_mask)).sum()) if not action_series.empty else 0
 
     fifo_pnl, fifo_closed, _ = compute_session_pnl_from_orders(df_day)
     day_pnl = trades_pnl if has_day_trades_file_rows else fifo_pnl
