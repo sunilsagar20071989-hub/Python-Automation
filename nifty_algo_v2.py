@@ -1264,6 +1264,67 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
+TRANSIENT_NET_ERRORS = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    TimeoutError,
+    OSError,
+)
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    if isinstance(exc, TRANSIENT_NET_ERRORS):
+        win_err = getattr(exc, "winerror", None)
+        if win_err in (10054, 10053, 10060, 10061, None):
+            return True
+    err_text = str(exc).lower()
+    return any(
+        k in err_text
+        for k in (
+            "10054",
+            "10053",
+            "connection aborted",
+            "connection reset",
+            "forcibly closed",
+            "read timed out",
+            "connecttimeouterror",
+            "timed out",
+            "max retries exceeded",
+            "remote end closed connection",
+        )
+    )
+
+
+def _safe_send_tg(msg: str) -> None:
+    try:
+        send_tg(msg)
+    except Exception as tg_exc:
+        logger.warning(f"Telegram send skipped after error: {tg_exc}")
+
+
+def _try_reconnect_smartapi(current_client: SmartConnect | None) -> SmartConnect | None:
+    relogin_fn = globals().get("relogin_smartapi")
+    if callable(relogin_fn):
+        try:
+            refreshed = relogin_fn()
+            if refreshed is not None:
+                logger.info("SmartAPI session refreshed via relogin_smartapi().")
+                return refreshed
+        except Exception as re_exc:
+            logger.warning(f"relogin_smartapi() failed: {re_exc}")
+
+    try:
+        refreshed = connect_smartapi()
+        if refreshed is not None:
+            logger.info("SmartAPI session reconnected via connect_smartapi().")
+            return refreshed
+    except Exception as conn_exc:
+        logger.warning(f"connect_smartapi() reconnect failed: {conn_exc}")
+
+    return current_client
+
+
 def _read_orders_safe_for_eod(file_path: str) -> pd.DataFrame:
     reader_fn = globals().get("_safe_read_orders_csv")
     if callable(reader_fn):
@@ -1369,8 +1430,7 @@ def _send_4pm_eod_summary(
             f"Session Day PnL: Rs {safe_pnl:+.2f}"
         )
 
-    # Single sender path to eliminate duplicate EOD alerts
-    send_tg(msg)
+    _safe_send_tg(msg)
     eod_summary_state["last_sent_key"] = send_key
     eod_summary_state["4pm_sent"] = session_date
 
@@ -1411,7 +1471,7 @@ def run_algo():
         f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
-    send_tg(
+    _safe_send_tg(
         f"Nifty Auto ITM Algo V2 Started\n"
         f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | OI_Shadow: {oi_shadow_flag}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | "
@@ -1429,7 +1489,7 @@ def run_algo():
     except Exception as exc:
         err_msg = f"SmartAPI / Master init error: {exc}"
         logger.exception(err_msg)
-        send_tg(err_msg)
+        _safe_send_tg(err_msg)
 
     send_scheduled_brief_if_due(client, start_now, sent_brief_tags)
 
@@ -1458,8 +1518,13 @@ def run_algo():
     halted_reason: str | None = saved_state.get("halted_reason")
     last_hb = datetime.now(IST) - timedelta(minutes=HEARTBEAT_MINUTES)
     last_status = "Initializing..."
+
     last_error_alert_ts = 0.0
     error_alert_cooldown_sec = 300.0
+    consecutive_errors = 0
+    base_backoff_sec = 3.0
+    max_backoff_sec = 60.0
+    max_retries_before_alert = 5
 
     while True:
         now = datetime.now(IST)
@@ -1507,13 +1572,10 @@ def run_algo():
                 if trade.lock_alert_pending:
                     trade.lock_alert_pending = False
                     lock_inr_label = f"Rs +{PROFIT_LOCK_INR:.0f}"
-                    try:
-                        send_tg(
-                            f"PROFIT LOCK SET ({lock_inr_label}) | {trade.symbol} SL locked at {trade.sl_price:.2f} "
-                            f"(Target: {trade.target_price:.2f} | LTP: {ltp:.2f})"
-                        )
-                    except Exception as tg_exc:
-                        logger.warning(f"Profit lock alert error: {tg_exc}")
+                    _safe_send_tg(
+                        f"PROFIT LOCK SET ({lock_inr_label}) | {trade.symbol} SL locked at {trade.sl_price:.2f} "
+                        f"(Target: {trade.target_price:.2f} | LTP: {ltp:.2f})"
+                    )
 
                 exit_reason = None
                 outcome = "FLAT"
@@ -1556,7 +1618,7 @@ def run_algo():
                         else:
                             cb_cooldown_until = now + timedelta(minutes=CB_COOLDOWN_MINUTES)
                             consec_losses = 0
-                            send_tg(f"CB Cooldown started for {CB_COOLDOWN_MINUTES}m after consecutive SL hits.")
+                            _safe_send_tg(f"CB Cooldown started for {CB_COOLDOWN_MINUTES}m after consecutive SL hits.")
                     elif consec_wins >= MAX_CONSECUTIVE_WINS:
                         halted_reason = f"Circuit Breaker: {consec_wins} consecutive wins"
                     elif trades_today >= MAX_DAILY_TRADES:
@@ -1578,16 +1640,13 @@ def run_algo():
                     except Exception as trd_exc:
                         logger.error(f"Exit trade book log error: {trd_exc}")
 
-                    try:
-                        send_tg(
-                            f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
-                            f"Reason: {exit_reason}\n"
-                            f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
-                            f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
-                            f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
-                        )
-                    except Exception as tg_exc:
-                        logger.error(f"Exit Telegram alert error: {tg_exc}")
+                    _safe_send_tg(
+                        f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
+                        f"Reason: {exit_reason}\n"
+                        f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
+                        f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
+                        f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
+                    )
 
                     trade = None
                     last_trade_dt = now
@@ -1673,7 +1732,7 @@ def run_algo():
                                 now_mono = time.monotonic()
                                 if (now_mono - no_contract_last_alert.get(nc_key, -1e9)) >= no_contract_cooldown_sec:
                                     no_contract_last_alert[nc_key] = now_mono
-                                    send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
+                                    _safe_send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
                             else:
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
@@ -1717,7 +1776,7 @@ def run_algo():
                                         f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
                                     )
                                     candle_sl_str = f" | CandleSL:{last_candle_sl_ref:.2f}" if last_candle_sl_ref is not None else ""
-                                    send_tg(
+                                    _safe_send_tg(
                                         f"ENTRY ({side}) {sym} [{status_tag}]\n"
                                         f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}{candle_sl_str}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
                                         f"{level_summary}\n"
@@ -1728,11 +1787,12 @@ def run_algo():
                                     if LOG_TRADE_EVEN_WITHOUT_FUNDS:
                                         last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
 
+            consecutive_errors = 0
             logger.info(last_status)
 
             if (now - last_hb).total_seconds() >= HEARTBEAT_MINUTES * 60:
                 pos_str = f"{trade.symbol} @{trade.entry_price:.2f} [{trade.mode_tag}]" if trade else "FLAT"
-                send_tg(
+                _safe_send_tg(
                     f"Heartbeat ({now.strftime('%H:%M')}) | {pos_str} | "
                     f"Trades: {trades_today}/{MAX_DAILY_TRADES} | PnL: Rs {day_pnl:.2f}\n"
                     f"{last_status}"
@@ -1740,25 +1800,33 @@ def run_algo():
                 last_hb = now
 
         except Exception as exc:
-            err_text = str(exc)
-            if any(
-                k in err_text
-                for k in (
-                    "Read timed out",
-                    "ConnectTimeoutError",
-                    "timed out",
-                    "Max retries exceeded",
+            consecutive_errors += 1
+            now_mono = time.monotonic()
+
+            if _is_transient_api_error(exc):
+                backoff_s = min(max_backoff_sec, base_backoff_sec * (2 ** (consecutive_errors - 1)))
+                logger.warning(
+                    f"Transient API/socket error (#{consecutive_errors}): {exc} | retry in {backoff_s:.0f}s"
                 )
-            ):
-                logger.warning(f"API timeout skipped cleanly: {err_text}")
-                time.sleep(5)
+                if consecutive_errors >= 2:
+                    client = _try_reconnect_smartapi(client)
+
+                if (
+                    (now_mono - last_error_alert_ts >= error_alert_cooldown_sec)
+                    or (consecutive_errors == max_retries_before_alert)
+                ):
+                    _safe_send_tg(
+                        f"Algo net retry (#{consecutive_errors}): {type(exc).__name__} | backoff {backoff_s:.0f}s"
+                    )
+                    last_error_alert_ts = now_mono
+
+                time.sleep(backoff_s)
                 continue
 
             err_msg = f"Algo error: {exc}"
             logger.exception(err_msg)
-            now_mono = time.monotonic()
             if now_mono - last_error_alert_ts >= error_alert_cooldown_sec:
-                send_tg(err_msg)
+                _safe_send_tg(err_msg)
                 last_error_alert_ts = now_mono
 
         time.sleep(SCAN_INTERVAL_SEC)
