@@ -1505,6 +1505,37 @@ def _read_orders_safe_for_eod(file_path: str) -> pd.DataFrame:
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["timestamp", "status", "pnl"])
 
 
+def _eod_state_path() -> str:
+    base = globals().get("ALGO_STATE_FILE", "algo_state_v2.json")
+    return f"{base}.eod_state.json"
+
+
+def _load_persisted_eod_state() -> dict[str, str]:
+    path = _eod_state_path()
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_persisted_eod_state(state: dict[str, str]) -> None:
+    path = _eod_state_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.warning(f"EOD state save skipped: {exc}")
+
+
 def _send_4pm_eod_summary(
     now: datetime,
     eod_summary_state: dict[str, str],
@@ -1513,9 +1544,22 @@ def _send_4pm_eod_summary(
     day_pnl: float,
     force_send: bool = False,
 ):
-    now_ist = now.astimezone(IST) if getattr(now, "tzinfo", None) else IST.localize(now)
-    session_date = (now_ist.date() - timedelta(days=1)).strftime("%Y-%m-%d")
-    today_str = now_ist.strftime("%Y-%m-%d")
+    now_ist = now.astimezone(IST) if getattr(now, "tzinfo", None) else now.replace(tzinfo=IST)
+
+    # Off-hours / midnight / weekend runs mein purani EOD summary repeat na ho
+    if not force_send:
+        if now_ist.weekday() >= 5:
+            return
+        cutoff_hm = globals().get("MARKET_CLOSE_TIME", (15, 25))
+        if (now_ist.hour, now_ist.minute) < cutoff_hm:
+            return
+
+    persisted = _load_persisted_eod_state()
+    for k, v in persisted.items():
+        eod_summary_state.setdefault(k, v)
+
+    session_date = now_ist.strftime("%Y-%m-%d")
+    today_str = session_date
     send_key = f"eod:{session_date}"
 
     if not force_send and eod_summary_state.get("last_sent_key") == send_key:
@@ -1524,12 +1568,15 @@ def _send_4pm_eod_summary(
     msg = ""
     try:
         from nifty_v2_books_and_summary import build_summary
-        msg = build_summary(
-            target_date=session_date,
-            orders_file=ORDERS_BOOK_FILE,
-            trades_file=TRADES_BOOK_FILE,
-            fallback_to_last_active=True,
-        ) or ""
+        msg = (
+            build_summary(
+                target_date=session_date,
+                orders_file=ORDERS_BOOK_FILE,
+                trades_file=TRADES_BOOK_FILE,
+                fallback_to_last_active=False,
+            )
+            or ""
+        )
     except Exception as exc:
         logger.exception(f"EOD build_summary error: {exc}")
         msg = (
@@ -1571,6 +1618,7 @@ def _send_4pm_eod_summary(
     _safe_send_tg(msg)
     eod_summary_state["last_sent_key"] = send_key
     eod_summary_state["4pm_sent"] = session_date
+    _save_persisted_eod_state(eod_summary_state)
 
 
 def _serialize_open_trade(trade: ActiveOptionTrade | None) -> dict | None:
@@ -1595,7 +1643,7 @@ def run_algo():
     start_now = datetime.now(IST)
     today_init_str = start_now.strftime("%Y-%m-%d")
     sent_brief_tags: set[str] = set()
-    eod_summary_state: dict[str, str] = {}
+    eod_summary_state: dict[str, str] = _load_persisted_eod_state()
     no_contract_last_alert: dict[str, float] = {}
     no_contract_cooldown_sec = 600.0
 
@@ -1609,21 +1657,25 @@ def run_algo():
         f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
-    logger.info(
-        f"Nifty Auto ITM Algo V2 Started | "
-        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | "
-        f"OI_Shadow: {oi_shadow_flag} | "
+    startup_body = (
+        f"Nifty Auto ITM Algo V2 Started\n"
+        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | OI_Shadow: {oi_shadow_flag}\n"
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | "
         f"NoEntry: {no_new_entry_hm[0]:02d}:{no_new_entry_hm[1]:02d} | "
-        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d} | "
-        f"{risk_line}"
+        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}"
     )
+
+    logger.info(f"{startup_body.replace(chr(10), ' | ')} | {risk_line}")
+
+    if start_now.weekday() < 5 and (8, 30) <= (start_now.hour, start_now.minute) <= (15, 30):
+        _safe_send_tg(startup_body)
 
     client: SmartConnect | None = None
     nifty_df = pd.DataFrame()
     try:
         client = connect_smartapi()
-        send_previous_day_summary(client)
+        if start_now.weekday() < 5 and (8, 30) <= (start_now.hour, start_now.minute) <= (15, 30):
+            send_previous_day_summary(client)
         nifty_df = load_nifty_options_master()
     except Exception as exc:
         err_msg = f"SmartAPI / Master init error: {exc}"
@@ -1641,7 +1693,6 @@ def run_algo():
     last_trade_dt: datetime | None = None
     last_sl_symbol: str | None = None
     last_sl_time: datetime | None = None
-    # CHANGED: include regime-flip tracking fields in initial state
     ema_pullback_state: dict = {
         today_init_str: {
             "CE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
@@ -1845,7 +1896,6 @@ def run_algo():
                         ema9_sig = float(sig_row["ema_9"])
                         ema21_sig = float(sig_row["ema_21"])
 
-                        # CHANGED: pass macro_15m so Part 2 can detect regime flips
                         ok_pb, pb_reason, candle_sl_lvl = evaluate_ema_pullback_confirmation(
                             df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key, macro_15m=macro_15m
                         )
@@ -1916,7 +1966,6 @@ def run_algo():
                                     client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
                                 )
                                 if accepted:
-                                    # CHANGED: clear flip flag and record last_side on accepted entry
                                     ema_pullback_state[day_key][side]["trades"] += 1
                                     ema_pullback_state[day_key][side]["pending"] = None
                                     ema_pullback_state[day_key][side]["flip_21ema_pending"] = False
