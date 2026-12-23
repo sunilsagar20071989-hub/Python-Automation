@@ -1031,10 +1031,46 @@ def evaluate_entry_conditions(
     return None, f"Scan | Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f}"
 
 
-# CHANGED: EMA pullback + next-candle confirmation + candle high/low SL mapping
+# CHANGED: EMA pullback + regime-flip 21 EMA validation + next-candle confirmation
 REQUIRE_NEXT_CANDLE_EMA_CONFIRM = True
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
+
+
+def _sync_regime_flip_state(
+    day_state: dict,
+    side_key: str,
+    macro_15m: str | None = None,
+) -> tuple[dict, bool]:
+    """
+    Bearish <-> Bullish flip detect karke flip ke baad first trade ko
+    21 EMA pullback confirmation ke liye mark karta hai.
+    """
+    for s in ("CE", "PE"):
+        s_entry = day_state.setdefault(s, {"trades": 0, "pending": None, "flip_21ema_pending": False})
+        s_entry.setdefault("trades", 0)
+        s_entry.setdefault("pending", None)
+        s_entry.setdefault("flip_21ema_pending", False)
+
+    prev_side = day_state.get("last_side")
+    regime_flipped = prev_side in ("CE", "PE") and prev_side != side_key
+
+    if macro_15m:
+        m_up = str(macro_15m).upper()
+        if side_key == "CE" and "BEAR" in m_up:
+            regime_flipped = True
+        elif side_key == "PE" and "BULL" in m_up:
+            regime_flipped = True
+
+    if regime_flipped:
+        opp_side = "PE" if side_key == "CE" else "CE"
+        day_state[opp_side]["pending"] = None
+        day_state[opp_side]["flip_21ema_pending"] = False
+        day_state[side_key]["pending"] = None
+        day_state[side_key]["flip_21ema_pending"] = True
+
+    day_state["last_side"] = side_key
+    return day_state[side_key], regime_flipped
 
 
 def evaluate_ema_pullback_confirmation(
@@ -1044,10 +1080,14 @@ def evaluate_ema_pullback_confirmation(
     ema21: float,
     state: dict,
     trade_date: str,
+    macro_15m: str | None = None,
 ) -> tuple[bool, str, float | None]:
     """
-- Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
-- Trade #2, #3, #4+ on side: pullback near 21 EMA -> next-candle break confirmation.
+- Normal rule:
+  - Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
+  - Trade #2+ on side: pullback near 21 EMA -> next-candle break confirmation.
+- Regime-flip rule (Bearish <-> Bullish):
+  - Flip ke baad pehla trade 21 EMA pullback + next-candle confirmation se execute hota hai.
 - Candle SL reference:
   - PE: touch candle HIGH (entry on next-candle LOW break)
   - CE: touch candle LOW (entry on next-candle HIGH break)
@@ -1062,15 +1102,16 @@ def evaluate_ema_pullback_confirmation(
     if side_key not in ("CE", "PE"):
         return False, "Invalid side", None
 
-    # CHANGED: keep per-date dict compatible with Part 3 state hooks
     day_state = state.setdefault(
         trade_date,
         {
-            "CE": {"trades": 0, "pending": None},
-            "PE": {"trades": 0, "pending": None},
+            "CE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+            "PE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+            "last_side": None,
         },
     )
-    s_state = day_state.setdefault(side_key, {"trades": 0, "pending": None})
+    s_state, flip_detected = _sync_regime_flip_state(day_state, side_key, macro_15m=macro_15m)
+
     if s_state["trades"] >= MAX_EMA_PULLBACK_TRADES_PER_SIDE:
         return False, f"{side_key} max {MAX_EMA_PULLBACK_TRADES_PER_SIDE} EMA pullback trades reached", None
 
@@ -1086,31 +1127,59 @@ def evaluate_ema_pullback_confirmation(
     c_low = float(conf_c["low"])
     c_close = float(conf_c["close"])
 
-    stage = s_state["trades"] + 1
-    target_ema = ema9 if stage == 1 else ema21
-    ema_label = "9EMA" if stage == 1 else "21EMA"
+    stage = int(s_state["trades"]) + 1
+    force_flip_21 = bool(s_state.get("flip_21ema_pending", False))
+    use_21_ema = force_flip_21 or (stage > 1)
+    target_ema = ema21 if use_21_ema else ema9
+    ema_label = "21EMA" if use_21_ema else "9EMA"
+    mode_label = "FLIP_21EMA" if force_flip_21 else ("SUBSEQUENT_21EMA" if use_21_ema else "FIRST_9EMA")
 
-    near_ema = (t_low <= target_ema + EMA_TOUCH_TOL_PTS) and (t_high >= target_ema - EMA_TOUCH_TOL_PTS)
+    tol = EMA_TOUCH_TOL_PTS * (1.25 if force_flip_21 else 1.0)
+    near_ema = (t_low <= target_ema + tol) and (t_high >= target_ema - tol)
 
     if side_key == "PE":
-        if near_ema:
-            s_state["pending"] = {"stage": stage, "ema": ema_label, "level_low": t_low, "sl_high": t_high}
         pending = s_state.get("pending")
+        if pending and pending.get("ema") != ema_label:
+            pending = None
+            s_state["pending"] = None
+        if near_ema:
+            pending = {
+                "stage": stage,
+                "ema": ema_label,
+                "mode": mode_label,
+                "level_low": t_low,
+                "sl_high": t_high,
+            }
+            s_state["pending"] = pending
         if pending and (c_low < pending["level_low"] or c_close < pending["level_low"]):
             sl_lvl = pending["sl_high"]
             s_state["pending"] = None
-            return True, f"PE #{pending['stage']} {pending['ema']} confirmed (SL high={sl_lvl:.2f})", sl_lvl
-        return False, f"Waiting PE #{stage} {ema_label} next-candle break", None
+            s_state["flip_21ema_pending"] = False
+            flip_tag = " [FLIP_SYNCED]" if flip_detected else ""
+            return True, f"PE #{pending['stage']} {pending['ema']} ({mode_label}) confirmed (SL high={sl_lvl:.2f}){flip_tag}", sl_lvl
+        return False, f"Waiting PE #{stage} {ema_label} ({mode_label}) next-candle break", None
 
     if side_key == "CE":
-        if near_ema:
-            s_state["pending"] = {"stage": stage, "ema": ema_label, "level_high": t_high, "sl_low": t_low}
         pending = s_state.get("pending")
+        if pending and pending.get("ema") != ema_label:
+            pending = None
+            s_state["pending"] = None
+        if near_ema:
+            pending = {
+                "stage": stage,
+                "ema": ema_label,
+                "mode": mode_label,
+                "level_high": t_high,
+                "sl_low": t_low,
+            }
+            s_state["pending"] = pending
         if pending and (c_high > pending["level_high"] or c_close > pending["level_high"]):
             sl_lvl = pending["sl_low"]
             s_state["pending"] = None
-            return True, f"CE #{pending['stage']} {pending['ema']} confirmed (SL low={sl_lvl:.2f})", sl_lvl
-        return False, f"Waiting CE #{stage} {ema_label} next-candle break", None
+            s_state["flip_21ema_pending"] = False
+            flip_tag = " [FLIP_SYNCED]" if flip_detected else ""
+            return True, f"CE #{pending['stage']} {pending['ema']} ({mode_label}) confirmed (SL low={sl_lvl:.2f}){flip_tag}", sl_lvl
+        return False, f"Waiting CE #{stage} {ema_label} ({mode_label}) next-candle break", None
 
     return False, "Invalid side", None
 
