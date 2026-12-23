@@ -1,4 +1,5 @@
 import csv
+import json
 import math
 import os
 from datetime import datetime
@@ -10,6 +11,7 @@ import requests
 IST = ZoneInfo("Asia/Kolkata")
 ORDERS_BOOK_FILE = "orders_book_v2.csv"
 TRADES_BOOK_FILE = "trades_book_v2.csv"
+EOD_STATE_FILE = f"{os.getenv('ALGO_STATE_FILE', 'algo_state_v2.json').strip() or 'algo_state_v2.json'}.eod_state.json"
 
 ORDERS_BOOK_COLUMNS = [
     "timestamp",
@@ -35,8 +37,11 @@ TRADES_BOOK_COLUMNS = [
     "entry_price",
     "exit_price",
     "pnl",
+    "pnl_pct",
     "exit_reason",
     "mode",
+    "status",
+    "notes",
 ]
 
 
@@ -86,9 +91,56 @@ def _normalize_day_series(series: pd.Series) -> pd.Series:
     return dt.dt.strftime("%Y-%m-%d").fillna("")
 
 
+def _to_ist(dt: datetime | None) -> datetime:
+    base = dt or datetime.now(IST)
+    if getattr(base, "tzinfo", None):
+        return base.astimezone(IST)
+    return base.replace(tzinfo=IST)
+
+
 def is_after_eod_cutoff(now: datetime | None = None, cutoff_hm: tuple[int, int] = (15, 25)) -> bool:
-    ts = (now or datetime.now(IST)).astimezone(IST)
-    return (ts.hour, ts.minute) >= cutoff_hm
+    ts = _to_ist(now)
+    return ts.weekday() < 5 and (ts.hour, ts.minute) >= cutoff_hm
+
+
+def load_eod_state(state_file: str = EOD_STATE_FILE) -> dict[str, str]:
+    if not os.path.exists(state_file):
+        return {}
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_eod_state(state: dict[str, str], state_file: str = EOD_STATE_FILE) -> None:
+    parent = os.path.dirname(state_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{state_file}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_path, state_file)
+
+
+def can_send_eod_summary(
+    now: datetime | None = None,
+    cutoff_hm: tuple[int, int] = (15, 25),
+    force_send: bool = False,
+    state_file: str = EOD_STATE_FILE,
+) -> tuple[bool, str]:
+    ts = _to_ist(now)
+    session_date = ts.strftime("%Y-%m-%d")
+    send_key = f"eod:{session_date}"
+    if force_send:
+        return True, send_key
+    if not is_after_eod_cutoff(ts, cutoff_hm=cutoff_hm):
+        return False, send_key
+    state = load_eod_state(state_file)
+    if state.get("last_sent_key") == send_key:
+        return False, send_key
+    return True, send_key
 
 
 def send_telegram(msg: str) -> bool:
@@ -152,8 +204,7 @@ def append_order_row(
     file_path: str = ORDERS_BOOK_FILE,
 ) -> dict:
     init_orders_book(file_path)
-    base_dt = now or datetime.now(IST)
-    ts = base_dt.astimezone(IST) if getattr(base_dt, "tzinfo", None) else base_dt.replace(tzinfo=IST)
+    ts = _to_ist(now)
 
     row = {
         "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -215,11 +266,16 @@ def record_trade_book(
     pnl: float,
     exit_reason: str,
     mode_tag: str = "PAPER",
+    status: str = "CLOSED",
+    notes: str = "",
     file_path: str = TRADES_BOOK_FILE,
 ) -> dict:
     init_trades_book(file_path)
-    ex_ts = exit_time.astimezone(IST) if getattr(exit_time, "tzinfo", None) else exit_time
-    en_ts = entry_time.astimezone(IST) if getattr(entry_time, "tzinfo", None) else entry_time
+    ex_ts = _to_ist(exit_time)
+    en_ts = _to_ist(entry_time)
+    ep = _to_float(entry_price, 0.0)
+    xp = _to_float(exit_price, 0.0)
+    pnl_pct = round(((xp - ep) / ep) * 100.0, 2) if ep > 0 else 0.0
 
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -228,11 +284,14 @@ def record_trade_book(
         "symbol": str(symbol).strip(),
         "side": str(side).strip().upper(),
         "qty": _to_int(qty, 0),
-        "entry_price": round(_to_float(entry_price, 0.0), 2),
-        "exit_price": round(_to_float(exit_price, 0.0), 2),
+        "entry_price": round(ep, 2),
+        "exit_price": round(xp, 2),
         "pnl": round(_to_float(pnl, 0.0), 2),
+        "pnl_pct": pnl_pct,
         "exit_reason": str(exit_reason).strip().replace("\n", " "),
         "mode": str(mode_tag).strip().upper(),
+        "status": str(status).strip().upper(),
+        "notes": str(notes).strip().replace("\n", " "),
     }
 
     with open(file_path, mode="a", newline="", encoding="utf-8") as f:
