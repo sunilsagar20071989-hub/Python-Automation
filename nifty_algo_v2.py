@@ -1571,10 +1571,12 @@ def run_algo():
     last_trade_dt: datetime | None = None
     last_sl_symbol: str | None = None
     last_sl_time: datetime | None = None
+    # CHANGED: include regime-flip tracking fields in initial state
     ema_pullback_state: dict = {
         today_init_str: {
-            "CE": {"trades": 0, "pending": None},
-            "PE": {"trades": 0, "pending": None},
+            "CE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+            "PE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+            "last_side": None,
         }
     }
     last_candle_sl_ref: float | None = None
@@ -1598,10 +1600,23 @@ def run_algo():
     while True:
         now = datetime.now(IST)
         day_key = now.strftime("%Y-%m-%d")
-        ema_pullback_state.setdefault(
+        day_pb_state = ema_pullback_state.setdefault(
             day_key,
-            {"CE": {"trades": 0, "pending": None}, "PE": {"trades": 0, "pending": None}},
+            {
+                "CE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+                "PE": {"trades": 0, "pending": None, "flip_21ema_pending": False},
+                "last_side": None,
+            },
         )
+        for _side_key in ("CE", "PE"):
+            _s_entry = day_pb_state.setdefault(
+                _side_key,
+                {"trades": 0, "pending": None, "flip_21ema_pending": False},
+            )
+            _s_entry.setdefault("trades", 0)
+            _s_entry.setdefault("pending", None)
+            _s_entry.setdefault("flip_21ema_pending", False)
+        day_pb_state.setdefault("last_side", None)
 
         send_scheduled_brief_if_due(client, now, sent_brief_tags)
         _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl, force_send=False)
@@ -1760,8 +1775,9 @@ def run_algo():
                         ema9_sig = float(sig_row["ema_9"])
                         ema21_sig = float(sig_row["ema_21"])
 
+                        # CHANGED: pass macro_15m so Part 2 can detect regime flips
                         ok_pb, pb_reason, candle_sl_lvl = evaluate_ema_pullback_confirmation(
-                            df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key
+                            df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key, macro_15m=macro_15m
                         )
                         if not ok_pb:
                             last_status = pb_reason
@@ -1830,8 +1846,11 @@ def run_algo():
                                     client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
                                 )
                                 if accepted:
+                                    # CHANGED: clear flip flag and record last_side on accepted entry
                                     ema_pullback_state[day_key][side]["trades"] += 1
                                     ema_pullback_state[day_key][side]["pending"] = None
+                                    ema_pullback_state[day_key][side]["flip_21ema_pending"] = False
+                                    ema_pullback_state[day_key]["last_side"] = side
 
                                     trade = ActiveOptionTrade(
                                         sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
