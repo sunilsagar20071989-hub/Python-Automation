@@ -6,7 +6,8 @@ concurrency:
 
 on:
   schedule:
-    # 03:55 UTC = 09:25 IST (Mon-Fri)
+    # 03:15 UTC = 08:45 IST (Morning Brief), 03:55 UTC = 09:25 IST (Mon-Fri)
+    - cron: "15 3 * * 1-5"
     - cron: "55 3 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -38,6 +39,9 @@ jobs:
     env:
       TZ: Asia/Kolkata
       PYTHONUNBUFFERED: "1"
+      ENABLE_MORNING_BRIEF: "true"
+      SEND_STARTUP_PING: "false"
+      DISABLE_EXIT_EOD_TG: "1"
       PAPER_TRADING: ${{ github.event.inputs.paper_trading || 'true' }}
       OI_SHADOW_ONLY: ${{ github.event.inputs.oi_shadow_only || 'true' }}
       REJECT_ON_OC_FALLBACK: ${{ github.event.inputs.reject_on_oc_fallback || 'true' }}
