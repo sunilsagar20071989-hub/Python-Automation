@@ -1399,7 +1399,6 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
     log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info} | {margin_note}".strip(" |"))
     return True, status_tag
     
-# =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
 TRANSIENT_NET_ERRORS = (
@@ -1657,12 +1656,15 @@ def run_algo():
         f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
+    run_time_ist = start_now.strftime("%H:%M IST (%Y-%m-%d)")
     startup_body = (
         f"Nifty Auto ITM Algo V2 Started\n"
         f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | OI_Shadow: {oi_shadow_flag}\n"
-        f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | "
-        f"NoEntry: {no_new_entry_hm[0]:02d}:{no_new_entry_hm[1]:02d} | "
-        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}"
+        f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} IST | "
+        f"NoEntry: {no_new_entry_hm[0]:02d}:{no_new_entry_hm[1]:02d} IST | "
+        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d} IST | "
+        f"Timeout: {MAX_HOLD_MINUTES}m\n"
+        f"Run Time: {run_time_ist}"
     )
 
     logger.info(f"{startup_body.replace(chr(10), ' | ')} | {risk_line}")
