@@ -18,6 +18,10 @@ jobs:
     timeout-minutes: 25
 
     env:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
+      GITHUB_EVENT_NAME: ${{ github.event_name }}
+      MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
       FULL_MARKET_MAX_STOCKS: "0"
       SCREENER_BATCH_SIZE: "150"
       MIN_AVG_VOLUME_20D: "100000"
