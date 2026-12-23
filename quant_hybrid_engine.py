@@ -1,13 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime as dt
+import argparse
 import html
 import logging
 import os
 import re
+import sys
 import time
 import pandas as pd
 import pytz
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import ta
 import yfinance as yf
 
@@ -41,10 +45,34 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger("MomentumQuantScreener")
 
 IST = pytz.timezone("Asia/Kolkata")
-SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-})
+
+
+def _build_session() -> requests.Session:
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET", "POST"),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    })
+    return session
+
+
+SESSION = _build_session()
+
+# Schedule Settings (IST)
+ALLOWED_SLOTS_IST = ((8, 0), (13, 30), (18, 0))
+SLOT_TOLERANCE_MIN = max(1, int(os.getenv("SCHEDULE_TOLERANCE_MIN", "15")))
+FORCE_RUN_ENV = os.getenv("FORCE_RUN", "false").strip().lower() in {"1", "true", "yes", "on"}
+MANUAL_RUN_ENV = os.getenv("MANUAL_RUN", "false").strip().lower() in {"1", "true", "yes", "on"}
+GITHUB_EVENT_NAME = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
 
 # Technical & Scan Settings
 MAX_STOCKS = int(os.getenv("FULL_MARKET_MAX_STOCKS", "0"))
@@ -61,34 +89,81 @@ MAX_STRETCH_ABOVE_EMA9_PCT = float(os.getenv("MAX_STRETCH_ABOVE_EMA9_PCT", "6.0"
 ENFORCE_STRETCH_FILTER = os.getenv("ENFORCE_STRETCH_FILTER", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 # Fundamental Filter Settings
-MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))          # Market Cap > 10,000 Cr
-MIN_PE = float(os.getenv("MIN_PE", "20.0"))                        # Stock P/E > 20
-MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))      # ROCE > 15% OR ROE > 15%
-MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.01"))  # Debt to Equity <= 0.01
-FUNDAMENTAL_WORKERS = max(2, int(os.getenv("FUNDAMENTAL_WORKERS", "8")))
+MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))
+MIN_PE = float(os.getenv("MIN_PE", "20.0"))
+MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))
+MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.01"))
+FUNDAMENTAL_WORKERS = max(2, min(5, int(os.getenv("FUNDAMENTAL_WORKERS", "4"))))
 
 NON_EQUITY_PATTERN = re.compile(
-    r"(BEES|ETF|LIQUID|IETF|GOLD|SILVER|GILT|NIFTY|BANK|CONSUM|MOM50|MID150|SML250|ITETF|FINI)",
+    r"(BEES|ETF|LIQUID|IETF|GOLD|SILVER|GILT|NIFTY|MOM50|MID150|SML250|ITETF|FINI)",
     re.IGNORECASE,
 )
+
+SEPARATOR = "\n-----------------------------------\n"
+
+
+def is_within_allowed_slot(now_ist: dt, tolerance_min: int = SLOT_TOLERANCE_MIN) -> tuple[bool, str]:
+    now_mins = now_ist.hour * 60 + now_ist.minute
+    for h, m in ALLOWED_SLOTS_IST:
+        slot_mins = h * 60 + m
+        if abs(now_mins - slot_mins) <= tolerance_min:
+            return True, f"{h:02d}:{m:02d} IST"
+    slots_str = ", ".join(f"{h:02d}:{m:02d}" for h, m in ALLOWED_SLOTS_IST)
+    return False, f"Outside allowed IST slots ({slots_str} ±{tolerance_min}m)"
+
+
+def is_manual_run(force_run: bool = False) -> bool:
+    return bool(
+        force_run
+        or FORCE_RUN_ENV
+        or MANUAL_RUN_ENV
+        or GITHUB_EVENT_NAME == "workflow_dispatch"
+    )
+
+
+def _post_telegram_chunk(url: str, text: str) -> None:
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
+    for attempt in range(2):
+        try:
+            r = SESSION.post(url, data=payload, timeout=15)
+            if r.status_code == 400 and payload.get("parse_mode") == "HTML":
+                plain = re.sub(r"<[^>]+>", "", text)
+                SESSION.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": plain}, timeout=15).raise_for_status()
+                return
+            r.raise_for_status()
+            return
+        except requests.RequestException as exc:
+            if attempt == 1:
+                logger.warning("Telegram sendMessage failed: %s", exc)
+            else:
+                time.sleep(1.0)
 
 
 def send_telegram(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    blocks = message.split("\n-----------------------------------\n")
+    blocks = [b.strip() for b in message.split(SEPARATOR.strip()) if b.strip()]
     chunks = []
     current = ""
 
-    for idx, block in enumerate(blocks):
-        piece = block if idx == len(blocks) - 1 else f"{block}\n-----------------------------------"
+    for block in blocks:
+        piece = block if len(blocks) == 1 else f"{block}\n-----------------------------------"
         if len(piece) > 3500:
             if current:
                 chunks.append(current)
                 current = ""
-            for i in range(0, len(piece), 3500):
-                chunks.append(piece[i : i + 3500])
+            line_buf = ""
+            for ln in piece.splitlines():
+                if len(line_buf) + len(ln) + 1 > 3500:
+                    if line_buf:
+                        chunks.append(line_buf)
+                    line_buf = ln[:3500]
+                else:
+                    line_buf = f"{line_buf}\n{ln}" if line_buf else ln
+            if line_buf:
+                chunks.append(line_buf)
             continue
 
         if len(current) + len(piece) + 1 > 3500:
@@ -101,12 +176,8 @@ def send_telegram(message):
         chunks.append(current)
 
     for chunk in chunks:
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML"}
-        try:
-            r = SESSION.post(url, data=payload, timeout=15)
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            logger.warning("Telegram sendMessage failed: %s", exc)
+        _post_telegram_chunk(url, chunk)
+        time.sleep(0.25)
 
 
 def send_telegram_document(file_path, caption=""):
@@ -125,42 +196,45 @@ def send_telegram_document(file_path, caption=""):
 
 def fetch_clean_nse_universe():
     url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-    try:
-        r = SESSION.get(url, timeout=30)
-        r.raise_for_status()
-        data = r.json()
-        if not isinstance(data, list) or not data:
-            logger.warning("Empty or invalid scrip master payload.")
-            return []
+    for attempt in range(2):
+        try:
+            r = SESSION.get(url, timeout=30)
+            r.raise_for_status()
+            data = r.json()
+            if not isinstance(data, list) or not data:
+                logger.warning("Empty or invalid scrip master payload.")
+                return []
 
-        df = pd.DataFrame(data)
-        if not {"exch_seg", "symbol"}.issubset(df.columns):
-            logger.warning("Missing expected columns in scrip master.")
-            return []
+            df = pd.DataFrame(data)
+            if not {"exch_seg", "symbol"}.issubset(df.columns):
+                logger.warning("Missing expected columns in scrip master.")
+                return []
 
-        eq = df[
-            df["exch_seg"].astype(str).eq("NSE")
-            & df["symbol"].astype(str).str.endswith("-EQ")
-            & ~df["symbol"].astype(str).str.contains(r"\$|TEST|NIFTY|BANKNIFTY", regex=True, case=False)
-            & ~df["symbol"].astype(str).str.endswith(("-BE", "-BZ", "-SM", "-ST"))
-        ].copy()
+            eq = df[
+                df["exch_seg"].astype(str).eq("NSE")
+                & df["symbol"].astype(str).str.endswith("-EQ")
+                & ~df["symbol"].astype(str).str.contains(r"\$|TEST|NIFTY|BANKNIFTY", regex=True, case=False)
+                & ~df["symbol"].astype(str).str.endswith(("-BE", "-BZ", "-SM", "-ST"))
+            ].copy()
 
-        eq = eq.drop_duplicates(subset=["symbol"]).sort_values("symbol")
-        clean_symbols = []
-        for row in eq.itertuples():
-            sym = str(row.symbol).removesuffix("-EQ").strip()
-            name = str(getattr(row, "name", "") or "").strip()
-            if NON_EQUITY_PATTERN.search(sym) or (name and NON_EQUITY_PATTERN.search(name)):
-                continue
-            clean_symbols.append(sym)
+            eq = eq.drop_duplicates(subset=["symbol"]).sort_values("symbol")
+            clean_symbols = []
+            for row in eq.itertuples():
+                sym = str(row.symbol).removesuffix("-EQ").strip()
+                name = str(getattr(row, "name", "") or "").strip()
+                if NON_EQUITY_PATTERN.search(sym) or (name and NON_EQUITY_PATTERN.search(name)):
+                    continue
+                clean_symbols.append(sym)
 
-        if MAX_STOCKS > 0:
-            clean_symbols = clean_symbols[:MAX_STOCKS]
+            if MAX_STOCKS > 0:
+                clean_symbols = clean_symbols[:MAX_STOCKS]
 
-        return clean_symbols
-    except Exception as exc:
-        logger.warning("Failed to fetch NSE universe: %s", exc)
-        return []
+            return clean_symbols
+        except Exception as exc:
+            if attempt == 1:
+                logger.warning("Failed to fetch NSE universe: %s", exc)
+                return []
+            time.sleep(2.0)
 
 
 def _extract_symbol_df(batch_data, yf_symbol, is_single_ticker):
@@ -246,11 +320,9 @@ def _evaluate_technical(symbol, df):
     )
     ema_9_p, ema_21_p = float(p["ema_9"]), float(p["ema_21"])
 
-    # Swing trend filter: above 200 EMA when enabled
     if REQUIRE_ABOVE_200EMA and ltp <= ema_200_c:
         return None
 
-    # 52-week (~252 trading sessions) high proximity check
     high_window = df["high"].tail(252)
     high_52w = float(high_window.max()) if not high_window.empty else ltp
     dist_52w_pct = ((high_52w - ltp) / high_52w * 100.0) if high_52w > 0 else 0.0
@@ -344,85 +416,100 @@ def _pick_statement_value(df, candidate_keys):
 def _fetch_and_check_fundamentals(tech_item):
     symbol = tech_item["Symbol"]
     yf_symbol = f"{symbol}.NS"
-    try:
-        ticker = yf.Ticker(yf_symbol)
-        info = ticker.info or {}
+    for attempt in range(2):
+        try:
+            ticker = yf.Ticker(yf_symbol)
+            info = ticker.info or {}
 
-        # 1. Market Cap > 10,000 Cr (1 Cr = 1e7 INR)
-        mcap_raw = info.get("marketCap")
-        if mcap_raw is None:
+            mcap_raw = info.get("marketCap")
+            if mcap_raw is None:
+                return None
+            mcap_cr = float(mcap_raw) / 1e7
+            if mcap_cr <= MIN_MCAP_CR:
+                return None
+
+            pe_raw = info.get("trailingPE")
+            if pe_raw is None:
+                return None
+            pe_val = float(pe_raw)
+            if pe_val <= MIN_PE:
+                return None
+
+            de_raw = info.get("debtToEquity")
+            total_debt = info.get("totalDebt")
+            if de_raw is not None:
+                de_val = float(de_raw)
+                de_ratio = 0.0 if de_val == 0.0 else (de_val / 100.0)
+            elif total_debt is not None and float(total_debt) == 0.0:
+                de_ratio = 0.0
+            else:
+                return None
+
+            if de_ratio > MAX_DEBT_TO_EQUITY:
+                return None
+
+            roe_raw = info.get("returnOnEquity")
+            roe_pct = float(roe_raw) * 100.0 if roe_raw is not None else None
+
+            roce_raw = info.get("returnOnCapitalEmployed")
+            roce_pct = float(roce_raw) * 100.0 if roce_raw is not None else None
+
+            if roce_pct is None:
+                try:
+                    fin = ticker.financials
+                    bs = ticker.balance_sheet
+                    ebit = _pick_statement_value(fin, ["EBIT", "Operating Income"])
+                    tot_assets = _pick_statement_value(bs, ["Total Assets"])
+                    curr_liab = _pick_statement_value(bs, ["Current Liabilities", "Total Current Liabilities"])
+                    curr_liab = curr_liab if curr_liab is not None else 0.0
+                    if ebit is not None and tot_assets is not None and (tot_assets - curr_liab) > 0:
+                        roce_pct = (ebit / (tot_assets - curr_liab)) * 100.0
+                except Exception:
+                    pass
+
+            pass_roce = (roce_pct is not None) and (roce_pct > MIN_ROCE_OR_ROE)
+            pass_roe = (roe_pct is not None) and (roe_pct > MIN_ROCE_OR_ROE)
+            if not (pass_roce or pass_roe):
+                return None
+
+            enriched = dict(tech_item)
+            enriched["MCap_Cr"] = round(mcap_cr, 1)
+            enriched["PE"] = round(pe_val, 1)
+            enriched["ROCE_%"] = round(roce_pct, 1) if roce_pct is not None else None
+            enriched["ROE_%"] = round(roe_pct, 1) if roe_pct is not None else None
+            enriched["D_E"] = round(de_ratio, 4)
+            return enriched
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if attempt == 0 and ("429" in err_l or "too many requests" in err_l or "timed out" in err_l):
+                time.sleep(2.5)
+                continue
+            logger.warning("Fundamental check failed for %s: %s", symbol, exc)
             return None
-        mcap_cr = float(mcap_raw) / 1e7
-        if mcap_cr <= MIN_MCAP_CR:
-            return None
-
-        # 2. Stock P/E > 20
-        pe_raw = info.get("trailingPE")
-        if pe_raw is None:
-            return None
-        pe_val = float(pe_raw)
-        if pe_val <= MIN_PE:
-            return None
-
-        # 3. Debt to Equity <= 0.01 (Yahoo returns D/E in %, e.g., 1.0 = 0.01 ratio)
-        de_raw = info.get("debtToEquity")
-        total_debt = info.get("totalDebt")
-        if de_raw is not None:
-            de_val = float(de_raw)
-            de_ratio = 0.0 if de_val == 0.0 else (de_val / 100.0)
-        elif total_debt is not None and float(total_debt) == 0.0:
-            de_ratio = 0.0
-        else:
-            return None
-
-        if de_ratio > MAX_DEBT_TO_EQUITY:
-            return None
-
-        # 4. ROCE > 15% OR ROE > 15%
-        roe_raw = info.get("returnOnEquity")
-        roe_pct = float(roe_raw) * 100.0 if roe_raw is not None else None
-
-        roce_raw = info.get("returnOnCapitalEmployed")
-        roce_pct = float(roce_raw) * 100.0 if roce_raw is not None else None
-
-        if roce_pct is None:
-            try:
-                fin = ticker.financials
-                bs = ticker.balance_sheet
-                ebit = _pick_statement_value(fin, ["EBIT", "Operating Income"])
-                tot_assets = _pick_statement_value(bs, ["Total Assets"])
-                curr_liab = _pick_statement_value(bs, ["Current Liabilities", "Total Current Liabilities"])
-                curr_liab = curr_liab if curr_liab is not None else 0.0
-                if ebit is not None and tot_assets is not None and (tot_assets - curr_liab) > 0:
-                    roce_pct = (ebit / (tot_assets - curr_liab)) * 100.0
-            except Exception:
-                pass
-
-        pass_roce = (roce_pct is not None) and (roce_pct > MIN_ROCE_OR_ROE)
-        pass_roe = (roe_pct is not None) and (roe_pct > MIN_ROCE_OR_ROE)
-        if not (pass_roce or pass_roe):
-            return None
-
-        enriched = dict(tech_item)
-        enriched["MCap_Cr"] = round(mcap_cr, 1)
-        enriched["PE"] = round(pe_val, 1)
-        enriched["ROCE_%"] = round(roce_pct, 1) if roce_pct is not None else "N/A"
-        enriched["ROE_%"] = round(roe_pct, 1) if roe_pct is not None else "N/A"
-        enriched["D_E"] = round(de_ratio, 4)
-        return enriched
-    except Exception as exc:
-        logger.warning("Fundamental check failed for %s: %s", symbol, exc)
-        return None
 
 
-def execute_master_scan():
+def execute_master_scan(force_run: bool = False):
+    now_dt = dt.now(IST)
+    now_str = now_dt.strftime("%I:%M %p | %d-%b-%Y")
+    manual_trigger = is_manual_run(force_run=force_run)
+
+    if not manual_trigger:
+        allowed, reason = is_within_allowed_slot(now_dt)
+        if not allowed:
+            logger.info("Skipping scan at %s IST: %s", now_dt.strftime("%H:%M"), reason)
+            return
+
+    run_mode = "MANUAL" if manual_trigger else "SCHEDULED"
+    send_telegram(
+        f"🚀 <b>Quant Screener Started</b> ({run_mode})\n"
+        f"Time: <code>{html.escape(now_str)}</code> | Batch: {BATCH_SIZE}"
+    )
+
     symbols = fetch_clean_nse_universe()
     if not symbols:
         logger.warning("No NSE symbols fetched; aborting scan.")
+        send_telegram(f"⚠️ <b>Screener Alert:</b> NSE universe empty at <code>{html.escape(now_str)}</code>.")
         return
-
-    now_dt = dt.now(IST)
-    now_str = now_dt.strftime("%I:%M %p | %d-%b-%Y")
 
     send_telegram(
         f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE equity stocks in batches of {BATCH_SIZE} "
@@ -503,11 +590,13 @@ def execute_master_scan():
         f"<code>{html.escape(now_str)}</code>\n"
     ]
     for m in report_matches:
+        roce_disp = "N/A" if m["ROCE_%"] is None else f"{m['ROCE_%']}%"
+        roe_disp = "N/A" if m["ROE_%"] is None else f"{m['ROE_%']}%"
         lines.append(
             f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']} | <b>MCap:</b> ₹{m['MCap_Cr']:,.0f} Cr\n"
             f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
             f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
-            f"<b>52W High Gap:</b> {m['Dist_52WH_%']}% | <b>P/E:</b> {m['PE']} | <b>ROCE:</b> {m['ROCE_%']}% | <b>ROE:</b> {m['ROE_%']}% | <b>D/E:</b> {m['D_E']}\n"
+            f"<b>52W High Gap:</b> {m['Dist_52WH_%']}% | <b>P/E:</b> {m['PE']} | <b>ROCE:</b> {roce_disp} | <b>ROE:</b> {roe_disp} | <b>D/E:</b> {m['D_E']}\n"
             f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Volx:</b> {m['Vol_Ratio']}x | <b>Vol:</b> {m['Volume']:,}\n"
             f"-----------------------------------"
         )
@@ -532,5 +621,13 @@ def execute_master_scan():
                 pass
 
 
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--force", "--manual", action="store_true", dest="force")
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
 if __name__ == "__main__":
-    execute_master_scan()
+    parsed = _parse_args(sys.argv[1:])
+    execute_master_scan(force_run=parsed.force)
