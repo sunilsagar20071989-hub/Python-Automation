@@ -67,7 +67,10 @@ TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 
 TELEGRAM_BOT_TOKEN = _get_env_clean("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = _get_env_clean("TELEGRAM_CHAT_ID")
-SEND_STARTUP_PING = _get_env_clean("SEND_STARTUP_PING", default="false").lower() == "true"
+SEND_STARTUP_PING = False
+ENABLE_MORNING_BRIEF = _get_env_clean("ENABLE_MORNING_BRIEF", default="true").lower() == "true"
+MORNING_BRIEF_TIME = (8, 45)
+MORNING_BRIEF_CATCHUP_END = (9, 30)
 
 PAPER_TRADING = _get_env_clean("PAPER_TRADING", default="true").lower() == "true"
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True
@@ -325,8 +328,6 @@ def send_tg(msg: str, dedup_sec: float = 90.0):
 
 
 print(f"V2_TOP_LEVEL_HIT | token_len={len(TELEGRAM_BOT_TOKEN)} | chat_id={TELEGRAM_CHAT_ID}", flush=True)
-if SEND_STARTUP_PING and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-    send_tg("V2_TOP_LEVEL_HIT: nifty_algo_v2.py (P2) started", dedup_sec=30.0)
 
 
 try:
@@ -566,12 +567,80 @@ def get_india_vix(client: SmartConnect) -> float:
     return 15.0
 
 
+def _fetch_yahoo_quote(symbol: str) -> tuple[float | None, float | None]:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol)}"
+    try:
+        resp = SESSION.get(url, params={"interval": "1d", "range": "5d"}, timeout=8)
+        resp.raise_for_status()
+        result = ((resp.json() or {}).get("chart") or {}).get("result") or []
+        if not result:
+            return None, None
+        meta = result[0].get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+        if price is None:
+            return None, None
+        p_val = float(price)
+        if prev_close is not None and float(prev_close) > 0:
+            pct = ((p_val - float(prev_close)) / float(prev_close)) * 100.0
+            return p_val, pct
+        return p_val, None
+    except Exception:
+        return None, None
+
+
+def _fmt_quote_line(label: str, symbol: str, unit: str = "") -> str:
+    price, pct = _fetch_yahoo_quote(symbol)
+    if price is None:
+        return f"• {label}: N/A"
+    pct_str = f" ({pct:+.2f}%)" if pct is not None else ""
+    return f"• {label}: {price:.2f}{unit}{pct_str}"
+
+
 def build_global_and_metals_snapshot() -> str:
-    return "Snapshot skipped in offline/algo mode"
+    lines = [
+        _fmt_quote_line("S&P 500 (US)", "^GSPC"),
+        _fmt_quote_line("Nasdaq (US)", "^IXIC"),
+        _fmt_quote_line("Dow Jones (US)", "^DJI"),
+        _fmt_quote_line("Nikkei 225 (Japan)", "^N225"),
+        _fmt_quote_line("Hang Seng (HK)", "^HSI"),
+        _fmt_quote_line("Gold Global ($/oz)", "GC=F"),
+        _fmt_quote_line("Silver Global ($/oz)", "SI=F"),
+        _fmt_quote_line("Gold BeES (NSE)", "GOLDBEES.NS"),
+        _fmt_quote_line("Silver BeES (NSE)", "SILVERBEES.NS"),
+        _fmt_quote_line("Brent Crude ($)", "BZ=F"),
+        _fmt_quote_line("Dollar Index (DXY)", "DX-Y.NYB"),
+        _fmt_quote_line("USD / INR", "INR=X"),
+    ]
+    return "\n".join(lines)
 
 
 def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, sent_tags: set[str]):
-    return
+    if not ENABLE_MORNING_BRIEF:
+        return
+    ist_dt = now_ist.astimezone(IST) if getattr(now_ist, "tzinfo", None) else IST.localize(now_ist)
+    if ist_dt.weekday() >= 5:
+        return
+
+    hm = (ist_dt.hour, ist_dt.minute)
+    if not (MORNING_BRIEF_TIME <= hm <= MORNING_BRIEF_CATCHUP_END):
+        return
+
+    tag = f"{ist_dt.strftime('%Y-%m-%d')}:0845_BRIEF"
+    if tag in sent_tags:
+        return
+
+    vix_val = get_india_vix(client) if client is not None else 15.0
+    snap_block = build_global_and_metals_snapshot()
+    msg = (
+        f"08:45 AM MORNING BRIEF ({ist_dt.strftime('%d-%b-%Y %H:%M IST')})\n"
+        f"India VIX: {vix_val:.2f}\n"
+        f"-------------------------------------\n"
+        f"GLOBAL, GOLD/SILVER & CUES:\n"
+        f"{snap_block}"
+    )
+    send_tg(msg, dedup_sec=3600.0)
+    sent_tags.add(tag)
 
 
 def _append_shadow_oi_log(now_ist: datetime, side: str, status: str, reason: str):
@@ -1540,12 +1609,13 @@ def run_algo():
         f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
     )
 
-    _safe_send_tg(
-        f"Nifty Auto ITM Algo V2 Started\n"
-        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | OI_Shadow: {oi_shadow_flag}\n"
+    logger.info(
+        f"Nifty Auto ITM Algo V2 Started | "
+        f"Mode: {'PAPER' if PAPER_TRADING else 'LIVE'} | Qty: {base_qty} | "
+        f"OI_Shadow: {oi_shadow_flag} | "
         f"Start: {ENTRY_START_TIME[0]:02d}:{ENTRY_START_TIME[1]:02d} | "
         f"NoEntry: {no_new_entry_hm[0]:02d}:{no_new_entry_hm[1]:02d} | "
-        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d}\n"
+        f"SqOff: {SQUARE_OFF_TIME[0]:02d}:{SQUARE_OFF_TIME[1]:02d} | "
         f"{risk_line}"
     )
 
