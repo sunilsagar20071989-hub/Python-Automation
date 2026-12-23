@@ -1669,8 +1669,7 @@ def run_algo():
 
     logger.info(f"{startup_body.replace(chr(10), ' | ')} | {risk_line}")
 
-    if start_now.weekday() < 5 and (8, 30) <= (start_now.hour, start_now.minute) <= (15, 30):
-        _safe_send_tg(startup_body)
+            _safe_send_tg(startup_body)
 
     client: SmartConnect | None = None
     nifty_df = pd.DataFrame()
