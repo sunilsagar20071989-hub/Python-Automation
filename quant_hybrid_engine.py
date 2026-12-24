@@ -517,3 +517,169 @@ def _fetch_and_check_fundamentals(tech_item, reject_stats=None):
             err_l = str(exc).lower()
             if attempt == 0 and ("429" in err_l or "too many requests" in err_l or "timed out" in err_l):
                 time.sleep(2.5)
+                continue
+            if reject_stats is not None:
+                reject_stats["exc"] += 1
+            logger.warning("Fundamental check failed for %s: %s", symbol, exc)
+            return None
+
+
+def execute_master_scan(force_run: bool = False):
+    now_dt = dt.now(IST)
+    now_str = now_dt.strftime("%I:%M %p | %d-%b-%Y")
+    manual_trigger = is_manual_run(force_run=force_run)
+
+    if not manual_trigger:
+        allowed, reason = is_within_allowed_slot(now_dt)
+        if not allowed:
+            logger.info("Skipping scan at %s IST: %s", now_dt.strftime("%H:%M"), reason)
+            return
+
+    run_mode = "MANUAL" if manual_trigger else "SCHEDULED"
+    send_telegram(
+        f"🚀 <b>Quant Screener Started</b> ({run_mode})\n"
+        f"Time: <code>{html.escape(now_str)}</code> | Batch: {BATCH_SIZE}"
+    )
+
+    symbols = fetch_clean_nse_universe()
+    if not symbols:
+        logger.warning("No NSE symbols fetched; aborting scan.")
+        send_telegram(f"⚠️ <b>Screener Alert:</b> NSE universe empty at <code>{html.escape(now_str)}</code>.")
+        return
+
+    send_telegram(
+        f"⚡ <b>Engine Active:</b> Scanning {len(symbols)} NSE equity stocks in batches of {BATCH_SIZE} "
+        f"at <code>{html.escape(now_str)}</code>..."
+    )
+
+    tech_candidates = []
+    total_batches = (len(symbols) + BATCH_SIZE - 1) // BATCH_SIZE
+    download_period = "400d" if REQUIRE_ABOVE_200EMA else "150d"
+
+    for batch_idx in range(total_batches):
+        batch_syms = symbols[batch_idx * BATCH_SIZE : (batch_idx + 1) * BATCH_SIZE]
+        yf_tickers = [f"{s}.NS" for s in batch_syms]
+        is_single = len(yf_tickers) == 1
+
+        try:
+            batch_data = yf.download(
+                yf_tickers,
+                period=download_period,
+                interval="1d",
+                group_by="ticker",
+                progress=False,
+                threads=True,
+                auto_adjust=False,
+            )
+        except Exception as exc:
+            logger.warning("Batch %d/%d download failed: %s", batch_idx + 1, total_batches, exc)
+            continue
+
+        for symbol in batch_syms:
+            try:
+                yf_symbol = f"{symbol}.NS"
+                raw_df = _extract_symbol_df(batch_data, yf_symbol, is_single)
+                clean_df = _normalize_ohlcv(raw_df)
+                result = _evaluate_technical(symbol, clean_df)
+                if result:
+                    tech_candidates.append(result)
+            except Exception as exc:
+                logger.warning("Error evaluating %s: %s", symbol, exc)
+                continue
+
+        if batch_idx < total_batches - 1:
+            time.sleep(0.5)
+
+    logger.info("Technical candidates found: %d. Checking fundamentals...", len(tech_candidates))
+
+    reject_stats = {
+        "no_info": 0,
+        "mcap_fail": 0,
+        "pe_fail": 0,
+        "de_missing_or_fail": 0,
+        "roe_roce_fail": 0,
+        "exc": 0,
+    }
+
+    matches = []
+    if tech_candidates:
+        with ThreadPoolExecutor(max_workers=FUNDAMENTAL_WORKERS) as executor:
+            futures = [
+                executor.submit(_fetch_and_check_fundamentals, item, reject_stats)
+                for item in tech_candidates
+            ]
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res:
+                    matches.append(res)
+
+    if not matches:
+        rej_summary = ", ".join(f"{k}={v}" for k, v in reject_stats.items() if v > 0) or "none"
+        send_telegram(
+            f"ℹ️ <b>Scan Complete:</b> Checked {len(tech_candidates)} technical hits; "
+            f"0 stocks passed Fundamental Filters at <code>{html.escape(now_str)}</code>.\n"
+            f"Rejects: <code>{html.escape(rej_summary)}</code>"
+        )
+        return
+
+    def _rank(item):
+        cat = item["Category"]
+        if "Good Quality" in cat and "Movement" in cat:
+            return (0, -item["Vol_Ratio"])
+        if "Movement" in cat:
+            return (1, -item["Vol_Ratio"])
+        return (2, -item["RSI"])
+
+    matches.sort(key=_rank)
+    total_found = len(matches)
+    report_matches = matches[:MAX_REPORT_STOCKS] if MAX_REPORT_STOCKS > 0 else matches
+
+    lines = [
+        f"📊 <b>TECH + FUNDAMENTAL SCAN REPORT</b> (Showing {len(report_matches)} of {total_found})\n"
+        f"<code>{html.escape(now_str)}</code>\n"
+    ]
+    for m in report_matches:
+        mcap_disp = "N/A" if m["MCap_Cr"] is None else f"₹{m['MCap_Cr']:,.0f} Cr"
+        pe_disp = "N/A" if m["PE"] is None else str(m["PE"])
+        de_disp = "N/A" if m["D_E"] is None else str(m["D_E"])
+        roce_disp = "N/A" if m["ROCE_%"] is None else f"{m['ROCE_%']}%"
+        roe_disp = "N/A" if m["ROE_%"] is None else f"{m['ROE_%']}%"
+        lines.append(
+            f"<b>Stock:</b> {html.escape(m['Symbol'])} | <b>LTP:</b> ₹{m['LTP']} | <b>MCap:</b> {html.escape(mcap_disp)}\n"
+            f"<b>Bucket:</b> {html.escape(m['Category'])}\n"
+            f"<b>Signal:</b> {html.escape(m['Setups'])}\n"
+            f"<b>52W High Gap:</b> {m['Dist_52WH_%']}% | <b>P/E:</b> {pe_disp} | <b>ROCE:</b> {roce_disp} | <b>ROE:</b> {roe_disp} | <b>D/E:</b> {de_disp}\n"
+            f"<b>RSI:</b> {m['RSI']} | <b>ROC:</b> {m['ROC_%']}% | <b>Volx:</b> {m['Vol_Ratio']}x | <b>Vol:</b> {m['Volume']:,}\n"
+            f"-----------------------------------"
+        )
+    send_telegram("\n".join(lines))
+
+    excel_filename = f"Quant_Screener_{now_dt.strftime('%Y%m%d_%H%M%S')}.xlsx"
+    try:
+        cols = [
+            "Symbol", "Category", "LTP", "Dist_52WH_%", "MCap_Cr", "PE", "ROCE_%", "ROE_%", "D_E",
+            "Setups", "RSI", "ROC_%", "Vol_Ratio", "Volume"
+        ]
+        report_df = pd.DataFrame(matches)[cols]
+        report_df.to_excel(excel_filename, index=False)
+        send_telegram_document(excel_filename, caption=f"📁 <b>Excel Report ({total_found} stocks):</b> ({now_str})")
+    except Exception as exc:
+        logger.warning("Excel report generation/upload failed: %s", exc)
+    finally:
+        if os.path.exists(excel_filename):
+            try:
+                os.remove(excel_filename)
+            except OSError:
+                pass
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--force", "--manual", action="store_true", dest="force")
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+if __name__ == "__main__":
+    parsed = _parse_args(sys.argv[1:])
+    execute_master_scan(force_run=parsed.force)
