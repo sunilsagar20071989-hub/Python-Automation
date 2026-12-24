@@ -54,6 +54,15 @@ def _get_env_clean(*names: str, default: str = "") -> str:
     return default
 
 
+def _get_env_bool(*names: str, default: bool = False) -> bool:
+    raw = _get_env_clean(*names, default="true" if default else "false").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 IST = pytz.timezone("Asia/Kolkata")
 
 # =====================================================================
@@ -68,23 +77,23 @@ TOTP_SECRET = "".join(str(_RAW_TOTP).split()).replace("-", "").upper()
 TELEGRAM_BOT_TOKEN = _get_env_clean("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = _get_env_clean("TELEGRAM_CHAT_ID")
 SEND_STARTUP_PING = False
-ENABLE_MORNING_BRIEF = _get_env_clean("ENABLE_MORNING_BRIEF", default="true").lower() == "true"
+ENABLE_MORNING_BRIEF = _get_env_bool("ENABLE_MORNING_BRIEF", default=True)
 MORNING_BRIEF_TIME = (8, 45)
 MORNING_BRIEF_CATCHUP_END = (9, 30)
 
-PAPER_TRADING = _get_env_clean("PAPER_TRADING", default="true").lower() == "true"
+PAPER_TRADING = _get_env_bool("PAPER_TRADING", default=True)
 LOG_TRADE_EVEN_WITHOUT_FUNDS = True
 TRACK_REJECTED_IN_TRADES_BOOK = False
 USE_CLOSED_SIGNAL_CANDLE = True
-USE_OI_PCR_REJECTION = True
-REJECT_ON_OC_FALLBACK = True
-OI_SHADOW_ONLY = False
-OC_MAX_AGE_SEC = float(_get_env_clean("OC_MAX_AGE_SEC", default="180.0"))
+USE_OI_PCR_REJECTION = _get_env_bool("USE_OI_PCR_REJECTION", default=True)
+REJECT_ON_OC_FALLBACK = _get_env_bool("REJECT_ON_OC_FALLBACK", default=False)
+OI_SHADOW_ONLY = _get_env_bool("OI_SHADOW_ONLY", default=True)
+OC_MAX_AGE_SEC = float(_get_env_clean("OC_MAX_AGE_SEC", default="300.0"))
 OI_SHADOW_LOG_FILE = _get_env_clean("OI_SHADOW_LOG_FILE", default="logs/oi_shadow_decisions.csv")
 ALGO_STATE_FILE = _get_env_clean("ALGO_STATE_FILE", default="algo_state_v2.json")
 SCAN_INTERVAL_SEC = 30
 HEARTBEAT_MINUTES = 30
-EXIT_AFTER_MARKET_CLOSE = True
+EXIT_AFTER_MARKET_CLOSE = _get_env_bool("EXIT_AFTER_MARKET_CLOSE", default=True)
 COOLDOWN_MINUTES = 20
 SAME_STRIKE_COOLDOWN_MIN = COOLDOWN_MINUTES
 
@@ -132,7 +141,7 @@ EMA_SLOW = 21
 EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))
 EMA_CLUSTER_RATIO = 0.75
 ALLOW_FRESH_CROSS_ON_MERGE = False
-STRICT_RSI_ROC_GATES = _get_env_clean("STRICT_RSI_ROC_GATES", default="true").lower() == "true"
+STRICT_RSI_ROC_GATES = _get_env_bool("STRICT_RSI_ROC_GATES", default=True)
 ROC_MIN_ABS_BUFFER = float(_get_env_clean("ROC_MIN_ABS_BUFFER", default="0.05"))
 RSI_PERIOD = 14
 ROC_PERIOD = 9
@@ -173,7 +182,7 @@ USE_FIXED_PCT_SL_EXIT = False
 USE_FIXED_INR_TARGETS = False
 STRUCTURE_SL_BUFFER_PTS = float(_get_env_clean("STRUCTURE_SL_BUFFER_PTS", default="0.0"))
 STRUCTURE_RR_TARGET = float(_get_env_clean("STRUCTURE_RR_TARGET", default="2.0"))
-USE_STRUCTURE_RR_TARGET = _get_env_clean("USE_STRUCTURE_RR_TARGET", default="false").lower() == "true"
+USE_STRUCTURE_RR_TARGET = _get_env_bool("USE_STRUCTURE_RR_TARGET", default=False)
 
 MAX_LOSS_INR = 1000.0
 PROFIT_LOCK_INR = 1500.0
@@ -194,7 +203,7 @@ FULL_DAY_HALT_ON_CB = False
 CB_COOLDOWN_MINUTES = 30
 
 # Sequential EMA Pullback Confirmation Constants (1st: 9 EMA, 2nd+: 21 EMA)
-REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_clean("REQUIRE_NEXT_CANDLE_EMA_CONFIRM", default="true").lower() == "true"
+REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_bool("REQUIRE_NEXT_CANDLE_EMA_CONFIRM", default=True)
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
 
@@ -227,11 +236,6 @@ def is_ema_merged_or_flat(ema9: float, ema21: float, ema50: float | None = None)
 
 
 def detect_pullback_candle_structure(df_5m: pd.DataFrame, side: str, ema_col: str = "ema_9") -> dict | None:
-    """
-    Finds the pullback candle before confirmation/breakout and returns its structure SL:
-    - CE: pullback candle low is the stop-loss level (entry requires breaking above pullback candle high).
-    - PE: pullback candle high is the stop-loss level (entry requires breaking below pullback candle low).
-    """
     side_norm = str(side).upper().strip()
     if side_norm not in ("CE", "PE") or df_5m is None or len(df_5m) < 3:
         return None
@@ -280,11 +284,6 @@ def detect_pullback_candle_structure(df_5m: pd.DataFrame, side: str, ema_col: st
 
 
 def check_structure_sl_exit(position: dict, spot_ltp: float) -> tuple[bool, str]:
-    """
-    Primary exit guard based on the pullback candle's high/low:
-    - CE exits if spot breaks below the pullback candle low.
-    - PE exits if spot breaks above the pullback candle high.
-    """
     if not USE_STRUCTURE_SL or not position:
         return False, ""
     sl_spot = position.get("structure_sl_spot")
@@ -600,26 +599,45 @@ def load_nifty_options_master() -> pd.DataFrame:
     return nifty_df[nifty_df["expiry_dt"] >= today_start].sort_values("expiry_dt")
 
 
+_CANDLE_CACHE: dict[tuple[str, str], tuple[datetime, pd.DataFrame]] = {}
+
+
 def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5) -> pd.DataFrame:
     now_ist = datetime.now(IST)
-    res = safe_api_call(
-        client.getCandleData,
-        {
-            "exchange": NIFTY_EXCHANGE,
-            "symboltoken": token,
-            "interval": interval,
-            "fromdate": (now_ist - timedelta(days=days)).strftime("%Y-%m-%d 09:15"),
-            "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
-        },
-    )
-    rows = res.get("data") if isinstance(res, dict) else None
-    if not rows:
-        return pd.DataFrame()
-    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    return df.dropna(subset=["timestamp", "close"]).sort_values("timestamp").reset_index(drop=True)
+    cache_key = (str(token), str(interval))
+    lookback_days = max(int(days), 7 if interval == "FIFTEEN_MINUTE" else 5)
+
+    for attempt, span_days in enumerate((lookback_days, lookback_days + 5)):
+        res = safe_api_call(
+            client.getCandleData,
+            {
+                "exchange": NIFTY_EXCHANGE,
+                "symboltoken": token,
+                "interval": interval,
+                "fromdate": (now_ist - timedelta(days=span_days)).strftime("%Y-%m-%d 09:15"),
+                "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
+            },
+        )
+        rows = res.get("data") if isinstance(res, dict) else None
+        if rows:
+            df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+            for col in ["open", "high", "low", "close", "volume"]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+            clean = df.dropna(subset=["timestamp", "close"]).sort_values("timestamp").reset_index(drop=True)
+            if not clean.empty:
+                _CANDLE_CACHE[cache_key] = (now_ist, clean)
+                return clean
+        if attempt == 0:
+            time.sleep(1.0)
+
+    cached = _CANDLE_CACHE.get(cache_key)
+    if cached is not None:
+        cached_ts, cached_df = cached
+        if (now_ist - cached_ts).total_seconds() <= 900:
+            logger.warning(f"Using cached candles for {interval} (age={(now_ist - cached_ts).seconds}s)")
+            return cached_df.copy()
+    return pd.DataFrame()
 
 
 def send_previous_day_summary(client: SmartConnect):
@@ -790,8 +808,8 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
         if spot is not None and spot > 0:
             cfg = OIFilterConfig(
                 max_data_age_sec=OC_MAX_AGE_SEC,
-                shadow_only=False,
-                fail_closed=True,
+                shadow_only=OI_SHADOW_ONLY,
+                fail_closed=REJECT_ON_OC_FALLBACK,
             )
             decision = evaluate_oi_rejection(
                 side=side,
@@ -802,10 +820,11 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
                 cfg=cfg,
                 log_csv=Path(OI_SHADOW_LOG_FILE),
             )
-            if not decision.allowed:
+            if not decision.allowed and not OI_SHADOW_ONLY:
                 return False, f"OI_REJECT:{'|'.join(decision.reasons)}"
             pcr_str = f"{decision.pcr:.2f}" if decision.pcr is not None else "NA"
-            return True, f"OI_OK(PCR={pcr_str},src={decision.source})"
+            tag = "OI_SHADOW" if not decision.allowed else "OI_OK"
+            return True, f"{tag}(PCR={pcr_str},src={decision.source})"
     except ImportError:
         pass
 
@@ -817,14 +836,16 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
             if side == "CE" and pcr < PCR_CE_MIN:
                 msg = f"PCR {pcr:.2f} < {PCR_CE_MIN} blocks CE"
                 _append_shadow_oi_log(now_ist, side, "BLOCK_CE", msg)
-                return False, msg
+                return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
             if side == "PE" and pcr > PCR_PE_MAX:
                 msg = f"PCR {pcr:.2f} > {PCR_PE_MAX} blocks PE"
                 _append_shadow_oi_log(now_ist, side, "BLOCK_PE", msg)
-                return False, msg
+                return (True, f"SHADOW:{msg}") if OI_SHADOW_ONLY else (False, msg)
             return True, f"PCR:{pcr:.2f} (CE_OI:{int(ce_oi)}, PE_OI:{int(pe_oi)})"
 
     _append_shadow_oi_log(now_ist, side, "FALLBACK", "OC_EMPTY_OR_STALE")
+    if OI_SHADOW_ONLY or not REJECT_ON_OC_FALLBACK:
+        return True, "OI_FALLBACK_ALLOWED"
     return False, "REJECTED_OI_PCR:Fallback_Blocked"
 
 
@@ -848,74 +869,35 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     if valid_exp.empty:
         return None
 
-    valid_exp["strike_num"] = pd.to_numeric(valid_exp["strike"], errors="coerce")
-    valid_exp = valid_exp.dropna(subset=["strike_num"])
-    valid_exp = valid_exp[valid_exp["strike_num"] > 0]
-    if valid_exp.empty:
+    nearest_exp = valid_exp["expiry_dt"].min()
+    exp_df = valid_exp[valid_exp["expiry_dt"] == nearest_exp].copy()
+    exp_df["strike_pts"] = exp_df["strike"].apply(lambda s: float(s) / 100.0 if float(s) >= 100000 else float(s))
+
+    suffix = "CE" if side_norm == "CE" else "PE"
+    side_df = exp_df[exp_df[sym_col].astype(str).str.endswith(suffix)].copy()
+    if side_df.empty:
         return None
-
-    median_strike = float(valid_exp["strike_num"].median())
-    scale = 100.0 if median_strike > spot_val * 10.0 else 1.0
-    valid_exp["strike_pts"] = valid_exp["strike_num"] / scale
-
-    sym_series = valid_exp[sym_col].astype(str).str.upper().str.strip()
-    if "optiontype" in valid_exp.columns:
-        opt_series = valid_exp["optiontype"].astype(str).str.upper().str.strip()
-        side_mask = (opt_series == side_norm) | sym_series.str.endswith(side_norm)
-    else:
-        side_mask = sym_series.str.endswith(side_norm)
-
-    valid_exp = valid_exp[side_mask].copy()
-    if valid_exp.empty:
-        return None
-
-    min_off = float(ITM_MIN_OFFSET)
-    max_off = float(ITM_MAX_OFFSET)
-    pref_off = float(ITM_PREFERRED_OFFSET)
 
     if side_norm == "CE":
-        ideal_strike = round((spot_val - pref_off) / 50.0) * 50.0
+        side_df["itm_depth_pts"] = spot_val - side_df["strike_pts"]
     else:
-        ideal_strike = round((spot_val + pref_off) / 50.0) * 50.0
+        side_df["itm_depth_pts"] = side_df["strike_pts"] - spot_val
 
-    expiries = sorted(valid_exp["expiry_dt"].unique())
-    for exp_dt in expiries:
-        exp_df = valid_exp[valid_exp["expiry_dt"] == exp_dt]
-        if exp_df.empty:
-            continue
+    in_band = side_df[(side_df["itm_depth_pts"] >= ITM_MIN_OFFSET) & (side_df["itm_depth_pts"] <= ITM_MAX_OFFSET)].copy()
+    pool = in_band if not in_band.empty else side_df[side_df["itm_depth_pts"] > 0].copy()
+    if pool.empty:
+        return None
 
-        if side_norm == "CE":
-            itm_df = exp_df[
-                (exp_df["strike_pts"] <= spot_val - min_off)
-                & (exp_df["strike_pts"] >= spot_val - max_off)
-            ].copy()
-        else:
-            itm_df = exp_df[
-                (exp_df["strike_pts"] >= spot_val + min_off)
-                & (exp_df["strike_pts"] <= spot_val + max_off)
-            ].copy()
+    pool["pref_diff"] = (pool["itm_depth_pts"] - ITM_PREFERRED_OFFSET).abs()
+    chosen = pool.sort_values(["pref_diff", "strike_pts"]).iloc[0]
 
-        if itm_df.empty:
-            continue
-
-        itm_df["dist_from_ideal"] = (itm_df["strike_pts"] - ideal_strike).abs()
-        best_row = itm_df.sort_values(["dist_from_ideal", "strike_pts"]).iloc[0]
-        chosen_st = int(round(float(best_row["strike_pts"])))
-        itm_depth = (spot_val - chosen_st) if side_norm == "CE" else (chosen_st - spot_val)
-
-        if not (min_off <= itm_depth <= max_off):
-            continue
-
-        row = best_row.to_dict()
-        if "symbol" not in row and sym_col in row:
-            row["symbol"] = row[sym_col]
-        row["chosen_strike"] = chosen_st
-        row["itm_depth_pts"] = round(float(itm_depth), 1)
-        row["is_itm"] = True
-        row["target_delta"] = TARGET_DELTA
-        return row
-
-    return None
+    return {
+        "symbol": str(chosen[sym_col]),
+        "token": str(chosen.get("token", chosen.get("symboltoken", ""))),
+        "chosen_strike": int(round(float(chosen["strike_pts"]))),
+        "itm_depth_pts": float(chosen["itm_depth_pts"]),
+        "expiry": nearest_exp.strftime("%d%b%Y").upper(),
+    }    
     
 # =====================================================================
 # 4. OPENING, 15M MACRO & ENTRY SIGNAL ENGINE (STRICT P2 GATES)
@@ -1102,7 +1084,7 @@ def evaluate_entry_conditions(
     low_c = float(curr["low"])
     ema9 = float(curr["ema_9"])
     ema21 = float(curr["ema_21"])
-    ema50_5m = float(curr["ema_50"]) if "ema_50" in curr else None
+    ema50_5m = float(curr["ema_50"]) if _is_finite_num(curr.get("ema_50")) else None
     prev_ema9 = float(prev["ema_9"])
     prev_ema21 = float(prev["ema_21"])
     rsi_val = float(curr["rsi"])
@@ -1189,7 +1171,6 @@ def evaluate_entry_conditions(
     return None, f"Scan | Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f}"
 
 
-# CHANGED: EMA pullback + regime-flip 21 EMA validation + next-candle confirmation
 REQUIRE_NEXT_CANDLE_EMA_CONFIRM = True
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
@@ -1235,6 +1216,7 @@ def evaluate_ema_pullback_confirmation(
     state: dict,
     trade_date: str,
     macro_15m: str | None = None,
+    commit_trade: bool = False,
 ) -> tuple[bool, str, float | None]:
     if not REQUIRE_NEXT_CANDLE_EMA_CONFIRM:
         return True, "EMA_CONFIRM_OFF", None
@@ -1297,8 +1279,10 @@ def evaluate_ema_pullback_confirmation(
             s_state["pending"] = pending
         if pending and (c_low < pending["level_low"] or c_close < pending["level_low"]):
             sl_lvl = pending["sl_high"]
-            s_state["pending"] = None
-            s_state["flip_21ema_pending"] = False
+            if commit_trade:
+                s_state["trades"] = int(s_state["trades"]) + 1
+                s_state["pending"] = None
+                s_state["flip_21ema_pending"] = False
             flip_tag = " [FLIP_SYNCED]" if flip_detected else ""
             return True, f"PE #{pending['stage']} {pending['ema']} ({mode_label}) confirmed (SL high={sl_lvl:.2f}){flip_tag}", sl_lvl
         return False, f"Waiting PE #{stage} {ema_label} ({mode_label}) next-candle break", None
@@ -1319,8 +1303,10 @@ def evaluate_ema_pullback_confirmation(
             s_state["pending"] = pending
         if pending and (c_high > pending["level_high"] or c_close > pending["level_high"]):
             sl_lvl = pending["sl_low"]
-            s_state["pending"] = None
-            s_state["flip_21ema_pending"] = False
+            if commit_trade:
+                s_state["trades"] = int(s_state["trades"]) + 1
+                s_state["pending"] = None
+                s_state["flip_21ema_pending"] = False
             flip_tag = " [FLIP_SYNCED]" if flip_detected else ""
             return True, f"CE #{pending['stage']} {pending['ema']} ({mode_label}) confirmed (SL low={sl_lvl:.2f}){flip_tag}", sl_lvl
         return False, f"Waiting CE #{stage} {ema_label} ({mode_label}) next-candle break", None
@@ -2067,7 +2053,14 @@ def run_algo():
                         ema21_sig = float(sig_row["ema_21"])
 
                         ok_pb, pb_reason, candle_sl_lvl = evaluate_ema_pullback_confirmation(
-                            df_sig, side, ema9_sig, ema21_sig, ema_pullback_state, day_key, macro_15m=macro_15m
+                            df_sig,
+                            side,
+                            ema9_sig,
+                            ema21_sig,
+                            ema_pullback_state,
+                            day_key,
+                            macro_15m=macro_15m,
+                            commit_trade=False,
                         )
                         if not ok_pb:
                             last_status = pb_reason
@@ -2204,28 +2197,18 @@ def run_algo():
             if _is_transient_api_error(exc):
                 backoff_s = min(max_backoff_sec, base_backoff_sec * (2 ** (consecutive_errors - 1)))
                 logger.warning(
-                    f"Transient API/socket error (#{consecutive_errors}): {exc} | retry in {backoff_s:.0f}s"
+                    f"Transient API/socket error (#{consecutive_errors}): {exc} | Backing off {backoff_s:.1f}s"
                 )
                 if consecutive_errors >= 2:
                     client = _try_reconnect_smartapi(client)
-
-                if (
-                    (now_mono - last_error_alert_ts >= error_alert_cooldown_sec)
-                    or (consecutive_errors == max_retries_before_alert)
-                ):
-                    _safe_send_tg(
-                        f"Algo net retry (#{consecutive_errors}): {type(exc).__name__} | backoff {backoff_s:.0f}s"
-                    )
-                    last_error_alert_ts = now_mono
-
                 time.sleep(backoff_s)
                 continue
 
-            err_msg = f"Algo error: {exc}"
-            logger.exception(err_msg)
-            if now_mono - last_error_alert_ts >= error_alert_cooldown_sec:
-                _safe_send_tg(err_msg)
+            logger.exception(f"Loop error (#{consecutive_errors}): {exc}")
+            if consecutive_errors >= max_retries_before_alert and (now_mono - last_error_alert_ts) >= error_alert_cooldown_sec:
                 last_error_alert_ts = now_mono
+                _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
+            time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
 
         time.sleep(SCAN_INTERVAL_SEC)
 
