@@ -3,8 +3,9 @@ name: Nifty Algo Automation
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 3 * * 1-5'    # 08:45 AM IST (Morning Brief + Pre-market)
-    - cron: '15 11 * * 1-5'   # 04:45 PM IST (Evening Brief + Post-market)
+    - cron: '15 3 * * 1-5'    # 08:45 AM IST (Morning Brief)
+    - cron: '45 3 * * 1-5'    # 09:15 AM IST (Auto Run)
+    - cron: '0 11 * * 1-5'    # 04:30 PM IST (EOD Summary)
 
 permissions:
   contents: write
@@ -25,6 +26,10 @@ jobs:
       SMARTAPI_TOTP_SECRET: ${{ secrets.SMARTAPI_TOTP_SECRET || secrets.ANGEL_TOTP_SECRET }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      PAPER_TRADING: 'true'
+      OI_SHADOW_ONLY: 'true'
+      REJECT_ON_OC_FALLBACK: 'false'
+      EXIT_AFTER_MARKET_CLOSE: 'true'
 
     steps:
       - name: Checkout Repository
@@ -48,29 +53,25 @@ jobs:
         run: |
           set -o pipefail
           git rev-parse HEAD
-          head -n 6 nifty_algo.py
-          python -u nifty_algo.py | tee algo_run.log
+          python -u nifty_algo_v2.py | tee algo_run.log
 
-      - name: Verify TOP_LEVEL_HIT and TOP_TG_STATUS
+      - name: Verify Top-Level Hit
         if: always()
         run: |
           if [ ! -f algo_run.log ]; then
             echo "MISSING algo_run.log"
             exit 1
           fi
-          echo "=== TOP_LEVEL_HIT LINES ==="
-          grep -n "TOP_LEVEL_HIT" algo_run.log || (echo "TOP_LEVEL_HIT NOT FOUND"; exit 1)
-          echo "=== TOP_TG_STATUS LINES ==="
-          grep -n "TOP_TG_STATUS" algo_run.log || (echo "TOP_TG_STATUS NOT FOUND"; exit 1)
+          grep -n "V2_TOP_LEVEL_HIT" algo_run.log || (echo "V2_TOP_LEVEL_HIT NOT FOUND"; exit 1)
 
       - name: Save Order & Trade Books (If Generated)
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add orders_book.csv trades_book.csv nifty_auto_itm_algo.log 2>/dev/null || true
+          git add orders_book_v2.csv trades_book_v2.csv nifty_auto_itm_algo_v2.log algo_state_v2.json* 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git pull --rebase origin main --autostash || true
-            git commit -m "Update Nifty order & trade books [skip ci]"
+            git commit -m "Update Nifty V2 order & trade books [skip ci]"
             git push
           fi
