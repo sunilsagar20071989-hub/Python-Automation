@@ -57,7 +57,7 @@ def _get_env_clean(*names: str, default: str = "") -> str:
 IST = pytz.timezone("Asia/Kolkata")
 
 # =====================================================================
-# 1. CONFIGURATION & STRATEGY PARAMETERS (P2 AUDITED & LOCKED)
+# 1. CONFIGURATION & STRATEGY PARAMETERS (STRUCTURE SL LOCKED)
 # =====================================================================
 API_KEY = _get_env_clean("SMARTAPI_API_KEY", "ANGEL_API_KEY", default="YOUR_API_KEY")
 CLIENT_CODE = _get_env_clean("SMARTAPI_CLIENT_CODE", "ANGEL_CLIENT_CODE", default="YOUR_CLIENT_CODE")
@@ -167,16 +167,20 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
-# Risk / Profit Lock / Target (Locked to Fixed INR: -1000 / +1500 / +2500)
-USE_FIXED_INR_TARGETS = True
+# Risk & Exit Rules (Primary: Pullback Candle Structure SL; Fixed % Disabled)
+USE_STRUCTURE_SL = True
+USE_FIXED_PCT_SL_EXIT = False
+USE_FIXED_INR_TARGETS = False
+STRUCTURE_SL_BUFFER_PTS = float(_get_env_clean("STRUCTURE_SL_BUFFER_PTS", default="0.0"))
+STRUCTURE_RR_TARGET = float(_get_env_clean("STRUCTURE_RR_TARGET", default="2.0"))
+USE_STRUCTURE_RR_TARGET = _get_env_clean("USE_STRUCTURE_RR_TARGET", default="false").lower() == "true"
+
 MAX_LOSS_INR = 1000.0
 PROFIT_LOCK_INR = 1500.0
 PROFIT_LOCK_MIN_PEAK_INR = 1500.0
 MAX_TARGET_INR = 2500.0
 PROFIT_LOCK_BUFFER_INR = 0.0
 
-SL_PCT = 0.070
-TARGET_PCT = 0.160
 BREAKEVEN_TRIGGER_PCT = 0.070
 BREAKEVEN_BUFFER_PCT = 0.005
 COUNT_BE_AS_LOSS = False
@@ -219,6 +223,91 @@ def is_ema_merged_or_flat(ema9: float, ema21: float, ema50: float | None = None)
         cap = EMA_MIN_SPREAD_PTS * EMA_CLUSTER_RATIO
         if spread_9_21 < cap and spread_21_50 < cap:
             return True, f"EMA_CLUSTER(9-21={spread_9_21:.2f},21-50={spread_21_50:.2f})"
+    return False, ""
+
+
+def detect_pullback_candle_structure(df_5m: pd.DataFrame, side: str, ema_col: str = "ema_9") -> dict | None:
+    """
+    Finds the pullback candle before confirmation/breakout and returns its structure SL:
+    - CE: pullback candle low is the stop-loss level (entry requires breaking above pullback candle high).
+    - PE: pullback candle high is the stop-loss level (entry requires breaking below pullback candle low).
+    """
+    side_norm = str(side).upper().strip()
+    if side_norm not in ("CE", "PE") or df_5m is None or len(df_5m) < 3:
+        return None
+    if ema_col not in df_5m.columns:
+        return None
+
+    pullback_row = df_5m.iloc[-2]
+    confirm_row = df_5m.iloc[-1]
+
+    pb_high = float(pullback_row["high"])
+    pb_low = float(pullback_row["low"])
+    pb_ema = float(pullback_row[ema_col])
+    cf_close = float(confirm_row["close"])
+
+    if not all(math.isfinite(v) for v in (pb_high, pb_low, pb_ema, cf_close)):
+        return None
+
+    touched_ema = (pb_low - EMA_TOUCH_TOL_PTS) <= pb_ema <= (pb_high + EMA_TOUCH_TOL_PTS)
+    if not touched_ema:
+        return None
+
+    if side_norm == "CE":
+        confirmed = cf_close > pb_high
+        sl_spot = pb_low - STRUCTURE_SL_BUFFER_PTS
+        risk_pts = max(0.0, cf_close - sl_spot)
+        target_spot = (cf_close + risk_pts * STRUCTURE_RR_TARGET) if (USE_STRUCTURE_RR_TARGET and risk_pts > 0) else None
+    else:
+        confirmed = cf_close < pb_low
+        sl_spot = pb_high + STRUCTURE_SL_BUFFER_PTS
+        risk_pts = max(0.0, sl_spot - cf_close)
+        target_spot = (cf_close - risk_pts * STRUCTURE_RR_TARGET) if (USE_STRUCTURE_RR_TARGET and risk_pts > 0) else None
+
+    if not confirmed or risk_pts <= 0:
+        return None
+
+    return {
+        "side": side_norm,
+        "ema_ref": ema_col,
+        "pullback_ts": str(pullback_row.get("timestamp", "")),
+        "pullback_high": round(pb_high, 2),
+        "pullback_low": round(pb_low, 2),
+        "structure_sl_spot": round(sl_spot, 2),
+        "risk_pts": round(risk_pts, 2),
+        "target_spot": round(target_spot, 2) if target_spot is not None else None,
+    }
+
+
+def check_structure_sl_exit(position: dict, spot_ltp: float) -> tuple[bool, str]:
+    """
+    Primary exit guard based on the pullback candle's high/low:
+    - CE exits if spot breaks below the pullback candle low.
+    - PE exits if spot breaks above the pullback candle high.
+    """
+    if not USE_STRUCTURE_SL or not position:
+        return False, ""
+    sl_spot = position.get("structure_sl_spot")
+    if sl_spot is None or not math.isfinite(float(sl_spot)):
+        return False, ""
+
+    side_norm = str(position.get("side", "")).upper().strip()
+    sl_val = float(sl_spot)
+    ltp_val = float(spot_ltp)
+
+    if side_norm == "CE" and ltp_val <= sl_val:
+        return True, f"STRUCTURE_SL_CE(spot {ltp_val:.2f} <= pb_low {sl_val:.2f})"
+    if side_norm == "PE" and ltp_val >= sl_val:
+        return True, f"STRUCTURE_SL_PE(spot {ltp_val:.2f} >= pb_high {sl_val:.2f})"
+
+    target_spot = position.get("structure_target_spot")
+    if USE_STRUCTURE_RR_TARGET and target_spot is not None and math.isfinite(float(target_spot)):
+        tgt_val = float(target_spot)
+        if side_norm == "CE" and ltp_val >= tgt_val:
+            return True, f"STRUCTURE_TARGET_CE(spot {ltp_val:.2f} >= {tgt_val:.2f})"
+        if side_norm == "PE" and ltp_val <= tgt_val:
+            return True, f"STRUCTURE_TARGET_PE(spot {ltp_val:.2f} <= {tgt_val:.2f})"
+
     return False, ""
 
 
@@ -1111,10 +1200,6 @@ def _sync_regime_flip_state(
     side_key: str,
     macro_15m: str | None = None,
 ) -> tuple[dict, bool]:
-    """
-    Bearish <-> Bullish flip detect karke flip ke baad first trade ko
-    21 EMA pullback confirmation ke liye mark karta hai.
-    """
     for s in ("CE", "PE"):
         s_entry = day_state.setdefault(s, {"trades": 0, "pending": None, "flip_21ema_pending": False})
         s_entry.setdefault("trades", 0)
@@ -1151,16 +1236,6 @@ def evaluate_ema_pullback_confirmation(
     trade_date: str,
     macro_15m: str | None = None,
 ) -> tuple[bool, str, float | None]:
-    """
-- Normal rule:
-  - Trade #1 on side: pullback near 9 EMA -> next-candle break confirmation.
-  - Trade #2+ on side: pullback near 21 EMA -> next-candle break confirmation.
-- Regime-flip rule (Bearish <-> Bullish):
-  - Flip ke baad pehla trade 21 EMA pullback + next-candle confirmation se execute hota hai.
-- Candle SL reference:
-  - PE: touch candle HIGH (entry on next-candle LOW break)
-  - CE: touch candle LOW (entry on next-candle HIGH break)
-    """
     if not REQUIRE_NEXT_CANDLE_EMA_CONFIRM:
         return True, "EMA_CONFIRM_OFF", None
 
@@ -1266,6 +1341,9 @@ class ActiveOptionTrade:
         qty: int,
         mode_tag: str,
         entry_time: datetime | None = None,
+        structure_sl_spot: float | None = None,
+        structure_target_spot: float | None = None,
+        pullback_candle_ts: str = "",
     ):
         self.symbol = symbol
         self.token = token
@@ -1274,6 +1352,10 @@ class ActiveOptionTrade:
         self.qty = max(1, int(qty))
         self.mode_tag = mode_tag
         self.entry_time = entry_time or datetime.now(IST)
+
+        self.structure_sl_spot = float(structure_sl_spot) if structure_sl_spot is not None else None
+        self.structure_target_spot = float(structure_target_spot) if structure_target_spot is not None else None
+        self.pullback_candle_ts = pullback_candle_ts
 
         loss_pts = MAX_LOSS_INR / self.qty
         lock_pts = PROFIT_LOCK_INR / self.qty
@@ -1293,6 +1375,20 @@ class ActiveOptionTrade:
         self.peak_pnl = 0.0
         self.peak_pct = 0.0
 
+    def to_state_dict(self) -> dict:
+        return {
+            "symbol": self.symbol,
+            "token": self.token,
+            "side": self.side,
+            "entry_price": self.entry_price,
+            "qty": self.qty,
+            "mode_tag": self.mode_tag,
+            "entry_time": self.entry_time.isoformat(),
+            "structure_sl_spot": self.structure_sl_spot,
+            "structure_target_spot": self.structure_target_spot,
+            "pullback_candle_ts": self.pullback_candle_ts,
+        }
+
     def unrealized_pnl(self, ltp: float) -> float:
         return round((float(ltp) - self.entry_price) * self.qty, 2)
 
@@ -1307,6 +1403,8 @@ class ActiveOptionTrade:
             cur_pct = ((ltp - self.entry_price) / self.entry_price) * 100.0
             if cur_pct > self.peak_pct:
                 self.peak_pct = round(cur_pct, 2)
+        if not USE_FIXED_INR_TARGETS:
+            return False
         min_lock_peak = globals().get("PROFIT_LOCK_MIN_PEAK_INR", PROFIT_LOCK_INR)
         if not self.profit_locked and ltp >= self.lock_trigger_price and self.peak_pnl >= min_lock_peak:
             self.profit_locked = True
@@ -1316,22 +1414,47 @@ class ActiveOptionTrade:
             return True
         return False
 
-    def evaluate_exit(self, ltp: float, now_ist: datetime, macro_trend: str = "") -> tuple[bool, str]:
+    def evaluate_exit(
+        self,
+        ltp: float,
+        now_ist: datetime,
+        macro_trend: str = "",
+        spot_ltp: float | None = None,
+    ) -> tuple[bool, str]:
         ltp = float(ltp)
         self.update_and_check_lock(ltp)
+
         if (now_ist.hour, now_ist.minute) >= _HARD_SQ_OFF_HM:
             return True, f"EOD Hard Square-Off ({_HARD_SQ_OFF_HM[0]:02d}:{_HARD_SQ_OFF_HM[1]:02d} IST)"
-        if ltp >= self.target_price:
-            return True, f"Target Hit ({ltp:.2f} >= {self.target_price:.2f})"
-        if self.profit_locked and ltp <= self.sl_price:
-            return True, f"Profit Lock Hit ({ltp:.2f} <= {self.sl_price:.2f})"
-        if (not self.profit_locked) and (ltp <= self.sl_price):
+
+        if spot_ltp is not None and math.isfinite(float(spot_ltp)):
+            hit_struct, struct_reason = check_structure_sl_exit(
+                {
+                    "side": self.side,
+                    "structure_sl_spot": self.structure_sl_spot,
+                    "structure_target_spot": self.structure_target_spot,
+                },
+                float(spot_ltp),
+            )
+            if hit_struct:
+                return True, struct_reason
+
+        if USE_FIXED_INR_TARGETS:
+            if ltp >= self.target_price:
+                return True, f"Target Hit ({ltp:.2f} >= {self.target_price:.2f})"
+            if self.profit_locked and ltp <= self.sl_price:
+                return True, f"Profit Lock Hit ({ltp:.2f} <= {self.sl_price:.2f})"
+            if (not self.profit_locked) and (ltp <= self.sl_price):
+                return True, f"SL Hit ({ltp:.2f} <= {self.sl_price:.2f})"
+        elif USE_FIXED_PCT_SL_EXIT and (not self.profit_locked) and (ltp <= self.sl_price):
             return True, f"SL Hit ({ltp:.2f} <= {self.sl_price:.2f})"
+
         if EXIT_ON_MACRO_FLIP and macro_trend:
             if self.side == "CE" and macro_trend == "BEARISH":
                 return True, "15m Macro Flipped BEARISH"
             if self.side == "PE" and macro_trend == "BULLISH":
                 return True, "15m Macro Flipped BULLISH"
+
         held_mins = (now_ist - self.entry_time).total_seconds() / 60.0
         if held_mins >= MAX_HOLD_MINUTES:
             return True, f"Max Hold Time Reached ({int(held_mins)}m)"
@@ -1399,6 +1522,7 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
     log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info} | {margin_note}".strip(" |"))
     return True, status_tag
     
+# =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
 TRANSIENT_NET_ERRORS = (
@@ -1545,7 +1669,6 @@ def _send_4pm_eod_summary(
 ):
     now_ist = now.astimezone(IST) if getattr(now, "tzinfo", None) else now.replace(tzinfo=IST)
 
-    # Off-hours / midnight / weekend runs mein purani EOD summary repeat na ho
     if not force_send:
         if now_ist.weekday() >= 5:
             return
@@ -1623,6 +1746,12 @@ def _send_4pm_eod_summary(
 def _serialize_open_trade(trade: ActiveOptionTrade | None) -> dict | None:
     if trade is None:
         return None
+    if hasattr(trade, "to_state_dict"):
+        data = trade.to_state_dict()
+        data["sl_price"] = float(trade.sl_price)
+        data["target_price"] = float(trade.target_price)
+        data["profit_locked"] = bool(trade.profit_locked)
+        return data
     return {
         "symbol": trade.symbol,
         "token": str(trade.token),
@@ -1634,7 +1763,41 @@ def _serialize_open_trade(trade: ActiveOptionTrade | None) -> dict | None:
         "sl_price": float(trade.sl_price),
         "target_price": float(trade.target_price),
         "profit_locked": bool(trade.profit_locked),
+        "structure_sl_spot": getattr(trade, "structure_sl_spot", None),
+        "structure_target_spot": getattr(trade, "structure_target_spot", None),
+        "pullback_candle_ts": getattr(trade, "pullback_candle_ts", ""),
     }
+
+
+def _restore_open_trade(saved_pos: dict | None) -> ActiveOptionTrade | None:
+    if not isinstance(saved_pos, dict) or not saved_pos.get("symbol"):
+        return None
+    try:
+        entry_raw = saved_pos.get("entry_time")
+        entry_dt = datetime.fromisoformat(entry_raw) if entry_raw else datetime.now(IST)
+        if getattr(entry_dt, "tzinfo", None) is None:
+            entry_dt = IST.localize(entry_dt)
+        restored = ActiveOptionTrade(
+            symbol=str(saved_pos["symbol"]),
+            token=str(saved_pos.get("token", "")),
+            side=str(saved_pos.get("side", "CE")),
+            entry_price=float(saved_pos.get("entry_price", 0.0)),
+            qty=int(saved_pos.get("qty", LOT_QTY)),
+            mode_tag=str(saved_pos.get("mode_tag", "PAPER")),
+            entry_time=entry_dt,
+            structure_sl_spot=saved_pos.get("structure_sl_spot"),
+            structure_target_spot=saved_pos.get("structure_target_spot"),
+            pullback_candle_ts=str(saved_pos.get("pullback_candle_ts", "")),
+        )
+        restored.profit_locked = bool(saved_pos.get("profit_locked", False))
+        if saved_pos.get("sl_price") is not None:
+            restored.sl_price = float(saved_pos["sl_price"])
+        if saved_pos.get("target_price") is not None:
+            restored.target_price = float(saved_pos["target_price"])
+        return restored
+    except Exception as exc:
+        logger.warning(f"Could not restore open_position from state: {exc}")
+        return None
 
 
 def run_algo():
@@ -1651,9 +1814,10 @@ def run_algo():
     sq_off_label = format_square_off_label()
     oi_shadow_flag = bool(OI_SHADOW_ONLY)
 
+    sl_mode_label = "Structure SL (Pullback High/Low)" if USE_STRUCTURE_SL else f"Rs -{MAX_LOSS_INR:.0f}"
     risk_line = (
-        f"SL: Rs -{MAX_LOSS_INR:.0f} | Lock: Rs +{PROFIT_LOCK_INR:.0f} | "
-        f"Target: Rs +{MAX_TARGET_INR:.0f} | Timeout: {MAX_HOLD_MINUTES}m"
+        f"SL: {sl_mode_label} | RR_Target: {USE_STRUCTURE_RR_TARGET} ({STRUCTURE_RR_TARGET}x) | "
+        f"Timeout: {MAX_HOLD_MINUTES}m"
     )
 
     run_time_ist = start_now.strftime("%H:%M IST (%Y-%m-%d)")
@@ -1689,7 +1853,7 @@ def run_algo():
         return
 
     saved_state = load_algo_state(today_init_str)
-    trade: ActiveOptionTrade | None = None
+    trade: ActiveOptionTrade | None = _restore_open_trade(saved_state.get("open_position"))
     last_trade_dt: datetime | None = None
     last_sl_symbol: str | None = None
     last_sl_time: datetime | None = None
@@ -1701,6 +1865,7 @@ def run_algo():
         }
     }
     last_candle_sl_ref: float | None = None
+    last_pullback_ts: str = ""
     cb_cooldown_until: datetime | None = None
     trades_today = int(saved_state.get("trades_today", 0) or 0)
     rejected_count = 0
@@ -1770,9 +1935,14 @@ def run_algo():
             vix = get_india_vix(client)
             macro_15m = get_macro_trend_15m(df_15m)
 
+            spot_fallback = float(df_sig.iloc[-1]["close"]) if (df_sig is not None and not df_sig.empty) else 0.0
+            spot_ltp = get_ltp(client, NIFTY_EXCHANGE, "Nifty 50", NIFTY_SPOT_TOKEN, spot_fallback)
+
             if trade is not None:
                 ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
-                should_exit, eval_reason = trade.evaluate_exit(ltp, now, macro_trend=macro_15m)
+                should_exit, eval_reason = trade.evaluate_exit(
+                    ltp, now, macro_trend=macro_15m, spot_ltp=spot_ltp
+                )
 
                 if trade.lock_alert_pending:
                     trade.lock_alert_pending = False
@@ -1789,9 +1959,9 @@ def run_algo():
                     exit_reason = eval_reason
                     if "Profit Lock Hit" in eval_reason:
                         outcome = "WIN" if not COUNT_BE_AS_LOSS else ("LOSS" if ltp < trade.entry_price else "WIN")
-                    elif "Target Hit" in eval_reason:
+                    elif "Target Hit" in eval_reason or "STRUCTURE_TARGET_" in eval_reason:
                         outcome = "WIN"
-                    elif "SL Hit" in eval_reason:
+                    elif "SL Hit" in eval_reason or "STRUCTURE_SL_" in eval_reason:
                         outcome = "LOSS" if ltp <= trade.entry_price else "WIN"
                     else:
                         outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
@@ -1806,7 +1976,7 @@ def run_algo():
                     pnl = trade.unrealized_pnl(ltp)
                     day_pnl = round(day_pnl + (pnl if _is_finite_num(pnl) else 0.0), 2)
 
-                    if "SL Hit" in exit_reason:
+                    if "SL Hit" in exit_reason or "STRUCTURE_SL_" in exit_reason:
                         last_sl_symbol = trade.symbol
                         last_sl_time = now
 
@@ -1904,7 +2074,18 @@ def run_algo():
                             logger.info(last_status)
                             time.sleep(SCAN_INTERVAL_SEC)
                             continue
-                        last_candle_sl_ref = candle_sl_lvl
+
+                        struct_info = detect_pullback_candle_structure(
+                            df_sig, side, ema_col="ema_21" if "21EMA" in pb_reason else "ema_9"
+                        )
+                        if struct_info is not None:
+                            last_candle_sl_ref = float(struct_info["structure_sl_spot"])
+                            last_pullback_ts = str(struct_info.get("pullback_ts", ""))
+                        else:
+                            last_candle_sl_ref = float(candle_sl_lvl) if candle_sl_lvl is not None else None
+                            touch_idx = -3 if USE_CLOSED_SIGNAL_CANDLE else -2
+                            last_pullback_ts = str(df_sig.iloc[touch_idx].get("timestamp", "")) if len(df_sig) >= 3 else ""
+
                         reason = f"{reason} | {pb_reason}"
 
                         pcr_ok, oi_info = (
@@ -1971,21 +2152,31 @@ def run_algo():
                                     ema_pullback_state[day_key][side]["flip_21ema_pending"] = False
                                     ema_pullback_state[day_key]["last_side"] = side
 
+                                    struct_tgt = struct_info.get("target_spot") if struct_info else None
                                     trade = ActiveOptionTrade(
-                                        sym, tok, side, entry_prem, trade_qty, status_tag, entry_time=now
+                                        sym,
+                                        tok,
+                                        side,
+                                        entry_prem,
+                                        trade_qty,
+                                        status_tag,
+                                        entry_time=now,
+                                        structure_sl_spot=last_candle_sl_ref,
+                                        structure_target_spot=struct_tgt,
+                                        pullback_candle_ts=last_pullback_ts,
                                     )
                                     last_trade_dt = now
                                     trades_today += 1
                                     save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
+                                    candle_sl_str = f"{last_candle_sl_ref:.2f}" if last_candle_sl_ref is not None else "N/A"
+                                    tgt_str = f"{struct_tgt:.2f}" if struct_tgt is not None else "Structure/Macro"
                                     level_summary = (
-                                        f"SL: {trade.sl_price:.2f} (-Rs {MAX_LOSS_INR:.0f}) | "
-                                        f"Lock@{trade.lock_trigger_price:.2f} (+Rs {PROFIT_LOCK_INR:.0f}) | "
-                                        f"Target: {trade.target_price:.2f} (+Rs {MAX_TARGET_INR:.0f})"
+                                        f"Struct SL (Spot): {candle_sl_str} | Target: {tgt_str} | "
+                                        f"MaxTrades: {trades_today}/{MAX_DAILY_TRADES}"
                                     )
-                                    candle_sl_str = f" | CandleSL:{last_candle_sl_ref:.2f}" if last_candle_sl_ref is not None else ""
                                     _safe_send_tg(
                                         f"ENTRY ({side}) {sym} [{status_tag}]\n"
-                                        f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}{candle_sl_str}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
+                                        f"Strike: {contract['chosen_strike']} (ITM:{itm_depth:.0f}pt, Spot:{spot:.1f}) | Prem: {entry_prem:.2f} | Qty: {trade_qty}\n"
                                         f"{level_summary}\n"
                                         f"{reason} | {oi_info}"
                                     )
