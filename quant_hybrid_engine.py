@@ -69,7 +69,7 @@ SESSION = _build_session()
 
 # Schedule Settings (IST) - Aligned with 08:00, 13:00, 18:00 IST workflow
 ALLOWED_SLOTS_IST = ((8, 0), (13, 0), (18, 0))
-SLOT_TOLERANCE_MIN = max(1, int(os.getenv("SCHEDULE_TOLERANCE_MIN", "20")))
+SLOT_TOLERANCE_MIN = max(1, int(os.getenv("SCHEDULE_TOLERANCE_MIN", "35")))
 FORCE_RUN_ENV = os.getenv("FORCE_RUN", "false").strip().lower() in {"1", "true", "yes", "on"}
 MANUAL_RUN_ENV = os.getenv("MANUAL_RUN", "false").strip().lower() in {"1", "true", "yes", "on"}
 GITHUB_EVENT_NAME = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
@@ -89,12 +89,14 @@ MAX_STRETCH_ABOVE_EMA9_PCT = float(os.getenv("MAX_STRETCH_ABOVE_EMA9_PCT", "6.0"
 ENFORCE_STRETCH_FILTER = os.getenv("ENFORCE_STRETCH_FILTER", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 # Fundamental Filter Settings
-MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "10000.0"))
-MIN_PE = float(os.getenv("MIN_PE", "20.0"))
+MIN_MCAP_CR = float(os.getenv("MIN_MCAP_CR", "2500.0"))
+MIN_PE = float(os.getenv("MIN_PE", "0.0"))
+MAX_PE = float(os.getenv("MAX_PE", "85.0"))
 MIN_ROCE_OR_ROE = float(os.getenv("MIN_ROCE_OR_ROE", "15.0"))
-MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.25"))
+MAX_DEBT_TO_EQUITY = float(os.getenv("MAX_DEBT_TO_EQUITY", "0.60"))
 STRICT_FUNDAMENTALS = os.getenv("STRICT_FUNDAMENTALS", "false").strip().lower() in {"1", "true", "yes", "on"}
-FUNDAMENTAL_WORKERS = max(2, min(6, int(os.getenv("FUNDAMENTAL_WORKERS", "4"))))
+FUNDAMENTAL_WORKERS = max(2, min(4, int(os.getenv("FUNDAMENTAL_WORKERS", "3"))))
+FUNDAMENTAL_SLEEP_SEC = max(0.0, float(os.getenv("FUNDAMENTAL_SLEEP_SEC", "0.15")))
 
 NON_EQUITY_PATTERN = re.compile(
     r"(BEES|ETF|LIQUID|IETF|GOLD|SILVER|GILT|NIFTY|MOM50|MID150|SML250|ITETF|FINI)",
@@ -419,6 +421,9 @@ def _fetch_and_check_fundamentals(tech_item, reject_stats=None):
     yf_symbol = f"{symbol}.NS"
     for attempt in range(2):
         try:
+            if FUNDAMENTAL_SLEEP_SEC > 0:
+                time.sleep(FUNDAMENTAL_SLEEP_SEC)
+
             ticker = yf.Ticker(yf_symbol)
             info = ticker.info or {}
 
@@ -451,7 +456,7 @@ def _fetch_and_check_fundamentals(tech_item, reject_stats=None):
                 pe_val = None
             else:
                 pe_val = float(pe_raw)
-                if pe_val <= MIN_PE:
+                if pe_val <= MIN_PE or (MAX_PE > 0 and pe_val > MAX_PE):
                     if reject_stats is not None:
                         reject_stats["pe_fail"] += 1
                     return None
@@ -464,15 +469,15 @@ def _fetch_and_check_fundamentals(tech_item, reject_stats=None):
             elif total_debt is not None and float(total_debt) == 0.0:
                 de_ratio = 0.0
             else:
+                if reject_stats is not None:
+                    reject_stats["de_missing"] += 1
                 if STRICT_FUNDAMENTALS:
-                    if reject_stats is not None:
-                        reject_stats["de_missing_or_fail"] += 1
                     return None
                 de_ratio = None
 
             if de_ratio is not None and de_ratio > MAX_DEBT_TO_EQUITY:
                 if reject_stats is not None:
-                    reject_stats["de_missing_or_fail"] += 1
+                    reject_stats["de_high"] += 1
                 return None
 
             roe_raw = info.get("returnOnEquity")
@@ -554,6 +559,7 @@ def execute_master_scan(force_run: bool = False):
 
     tech_candidates = []
     total_batches = (len(symbols) + BATCH_SIZE - 1) // BATCH_SIZE
+    failed_batches = 0
     download_period = "400d" if REQUIRE_ABOVE_200EMA else "150d"
 
     for batch_idx in range(total_batches):
@@ -572,6 +578,7 @@ def execute_master_scan(force_run: bool = False):
                 auto_adjust=False,
             )
         except Exception as exc:
+            failed_batches += 1
             logger.warning("Batch %d/%d download failed: %s", batch_idx + 1, total_batches, exc)
             continue
 
@@ -588,15 +595,21 @@ def execute_master_scan(force_run: bool = False):
                 continue
 
         if batch_idx < total_batches - 1:
-            time.sleep(0.5)
+            time.sleep(0.75)
 
-    logger.info("Technical candidates found: %d. Checking fundamentals...", len(tech_candidates))
+    logger.info(
+        "Technical candidates found: %d (failed batches: %d/%d). Checking fundamentals...",
+        len(tech_candidates),
+        failed_batches,
+        total_batches,
+    )
 
     reject_stats = {
         "no_info": 0,
         "mcap_fail": 0,
         "pe_fail": 0,
-        "de_missing_or_fail": 0,
+        "de_missing": 0,
+        "de_high": 0,
         "roe_roce_fail": 0,
         "exc": 0,
     }
@@ -613,12 +626,14 @@ def execute_master_scan(force_run: bool = False):
                 if res:
                     matches.append(res)
 
+    batch_note = f"\nBatches failed: <code>{failed_batches}/{total_batches}</code>" if failed_batches > 0 else ""
+
     if not matches:
         rej_summary = ", ".join(f"{k}={v}" for k, v in reject_stats.items() if v > 0) or "none"
         send_telegram(
             f"ℹ️ <b>Scan Complete:</b> Checked {len(tech_candidates)} technical hits; "
             f"0 stocks passed Fundamental Filters at <code>{html.escape(now_str)}</code>.\n"
-            f"Rejects: <code>{html.escape(rej_summary)}</code>"
+            f"Rejects: <code>{html.escape(rej_summary)}</code>{batch_note}"
         )
         return
 
@@ -636,7 +651,7 @@ def execute_master_scan(force_run: bool = False):
 
     lines = [
         f"📊 <b>TECH + FUNDAMENTAL SCAN REPORT</b> (Showing {len(report_matches)} of {total_found})\n"
-        f"<code>{html.escape(now_str)}</code>\n"
+        f"<code>{html.escape(now_str)}</code>{batch_note}\n"
     ]
     for m in report_matches:
         mcap_disp = "N/A" if m["MCap_Cr"] is None else f"₹{m['MCap_Cr']:,.0f} Cr"
