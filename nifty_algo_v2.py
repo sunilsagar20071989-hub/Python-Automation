@@ -45,14 +45,12 @@ def _load_local_env():
 
 _load_local_env()
 
-
 def _get_env_clean(*names: str, default: str = "") -> str:
     for name in names:
         val = os.getenv(name)
         if val is not None and str(val).strip() != "":
             return str(val).strip()
     return default
-
 
 def _get_env_bool(*names: str, default: bool = False) -> bool:
     raw = _get_env_clean(*names, default="true" if default else "false").strip().lower()
@@ -135,7 +133,7 @@ PULLBACK_EMA_TOL_PCT = 0.45
 MAX_CANDLE_RANGE_PCT = 0.75
 SIGNAL_TIMEFRAME = "FIVE_MINUTE"
 
-# Indicator & Market Filters
+# Indicator & Market Filters (Regime-Adjusted RSI/ROC + EMA Merge Block)
 EMA_FAST = 9
 EMA_SLOW = 21
 EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))
@@ -176,7 +174,7 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
-# Risk & Exit Rules
+# Risk & Exit Rules (Primary: Pullback Candle Structure SL; Fixed % Disabled)
 USE_STRUCTURE_SL = True
 USE_FIXED_PCT_SL_EXIT = False
 USE_FIXED_INR_TARGETS = False
@@ -202,11 +200,10 @@ MAX_CONSECUTIVE_WINS = 3
 FULL_DAY_HALT_ON_CB = False
 CB_COOLDOWN_MINUTES = 30
 
-# Sequential EMA Pullback Confirmation Constants
+# Sequential EMA Pullback Confirmation Constants (1st: 9 EMA, 2nd+: 21 EMA)
 REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_bool("REQUIRE_NEXT_CANDLE_EMA_CONFIRM", default=True)
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
-
 
 def get_rsi_roc_thresholds(regime: str = "TREND_STRONG") -> dict:
     key = (regime or "TREND_STRONG").strip().upper()
@@ -220,7 +217,6 @@ def get_rsi_roc_thresholds(regime: str = "TREND_STRONG") -> dict:
         },
     )
 
-
 def is_ema_merged_or_flat(ema9: float, ema21: float, ema50: float | None = None) -> tuple[bool, str]:
     if not (math.isfinite(ema9) and math.isfinite(ema21)):
         return True, "EMA_MERGE(non_finite)"
@@ -233,7 +229,6 @@ def is_ema_merged_or_flat(ema9: float, ema21: float, ema50: float | None = None)
         if spread_9_21 < cap and spread_21_50 < cap:
             return True, f"EMA_CLUSTER(9-21={spread_9_21:.2f},21-50={spread_21_50:.2f})"
     return False, ""
-
 
 def detect_pullback_candle_structure(df_5m: pd.DataFrame, side: str, ema_col: str = "ema_9") -> dict | None:
     side_norm = str(side).upper().strip()
@@ -282,7 +277,6 @@ def detect_pullback_candle_structure(df_5m: pd.DataFrame, side: str, ema_col: st
         "target_spot": round(target_spot, 2) if target_spot is not None else None,
     }
 
-
 def check_structure_sl_exit(position: dict, spot_ltp: float) -> tuple[bool, str]:
     if not USE_STRUCTURE_SL or not position:
         return False, ""
@@ -308,7 +302,6 @@ def check_structure_sl_exit(position: dict, spot_ltp: float) -> tuple[bool, str]
             return True, f"STRUCTURE_TARGET_PE(spot {ltp_val:.2f} <= {tgt_val:.2f})"
 
     return False, ""
-
 
 def save_algo_state(
     now_ist: datetime,
@@ -338,7 +331,6 @@ def save_algo_state(
         json.dump(payload, f, indent=2)
     os.replace(tmp_path, ALGO_STATE_FILE)
 
-
 def load_algo_state(today_str: str) -> dict:
     if not os.path.exists(ALGO_STATE_FILE):
         return {}
@@ -351,27 +343,22 @@ def load_algo_state(today_str: str) -> dict:
     except Exception:
         return {}
 
-
 def format_square_off_label() -> str:
     hh, mm = SQUARE_OFF_TIME
     return f"{hh:02d}:{mm:02d} Square-off"
 
-
 # =====================================================================
 # 2. LOGGING, BOOK WRAPPERS & TELEGRAM
 # =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8"),
+    ],
+)
 logger = logging.getLogger("NiftyAutoITMAlgoV2")
-if not logger.handlers:
-    logger.setLevel(logging.INFO)
-    _formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-    _stream_handler = logging.StreamHandler()
-    _stream_handler.setFormatter(_formatter)
-    _file_handler = logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8")
-    _file_handler.setFormatter(_formatter)
-    logger.addHandler(_stream_handler)
-    logger.addHandler(_file_handler)
-    logger.propagate = False
-
 
 def _fallback_is_after_eod_cutoff(now_ist: datetime | None = None) -> bool:
     dt = now_ist or datetime.now(IST)
@@ -383,7 +370,6 @@ SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)
 
 _TG_SEEN_HASHES: dict[str, float] = {}
 
-
 def _format_tg_html(msg: str) -> str:
     lines = msg.splitlines()
     if not lines:
@@ -392,7 +378,6 @@ def _format_tg_html(msg: str) -> str:
     for line in lines[1:]:
         formatted.append(html.escape(line))
     return "\n".join(formatted)
-
 
 def send_tg(msg: str, dedup_sec: float = 90.0):
     logger.info(msg.replace("\n", " | "))
@@ -419,7 +404,6 @@ def send_tg(msg: str, dedup_sec: float = 90.0):
 
 print(f"V2_TOP_LEVEL_HIT | token_len={len(TELEGRAM_BOT_TOKEN)} | chat_id={TELEGRAM_CHAT_ID}", flush=True)
 
-_V2_EXIT_SENT = False
 
 try:
     from nifty_v2_books_and_summary import (
@@ -435,6 +419,7 @@ try:
         _v2_is_after_eod_cutoff = _fallback_is_after_eod_cutoff
 
     _v2_init_books()
+    _V2_EXIT_SENT = False
 
     def _v2_on_exit() -> None:
         global _V2_EXIT_SENT
@@ -498,12 +483,10 @@ except Exception as _v2_mod_err:
             TRADES_BOOK_FILE, mode="a", header=not exists, index=False, lineterminator="\n"
         )
 
-
 def log_v2_order(now_ist: datetime, symbol: str, side: str, action: str, price: float, qty: int, status: str, notes: str = ""):
     mode = "PAPER" if PAPER_TRADING else "LIVE"
     full_notes = f"[{mode}] {notes}".strip() if notes else f"[{mode}]"
     record_order_book(now_ist, symbol, side, action, price, qty, status, full_notes, mode=mode)
-
 
 def log_v2_trade(entry_time: datetime, exit_time: datetime, symbol: str, side: str, qty: int, entry_price: float, exit_price: float, pnl: float, exit_reason: str):
     mode_tag = "PAPER" if PAPER_TRADING else "LIVE"
@@ -513,6 +496,7 @@ def log_v2_trade(entry_time: datetime, exit_time: datetime, symbol: str, side: s
 # =====================================================================
 # 3. BROKER, MARKET DATA & OPTION CHAIN HELPERS
 # =====================================================================
+
 def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
     for attempt in range(retries):
         try:
@@ -530,7 +514,6 @@ def safe_api_call(fn, *args, retries=3, delay=2.5, **kwargs):
             else:
                 raise
     return None
-
 
 def connect_smartapi() -> SmartConnect:
     if not API_KEY or API_KEY == "YOUR_API_KEY":
@@ -554,7 +537,6 @@ def connect_smartapi() -> SmartConnect:
     verify_smartapi_link(client, session)
     return client
 
-
 def verify_smartapi_link(smart_obj, session_data=None):
     has_jwt = bool(
         (isinstance(session_data, dict) and session_data.get("data", {}).get("jwtToken"))
@@ -573,7 +555,6 @@ def verify_smartapi_link(smart_obj, session_data=None):
         print(f"API_DATA_STATUS: ERROR ({exc})", flush=True)
     return False
 
-
 def get_available_margin(client: SmartConnect) -> float:
     try:
         rms = safe_api_call(client.rmsLimit)
@@ -585,7 +566,6 @@ def get_available_margin(client: SmartConnect) -> float:
     except Exception:
         pass
     return -1.0
-
 
 def load_nifty_options_master() -> pd.DataFrame:
     url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -602,7 +582,6 @@ def load_nifty_options_master() -> pd.DataFrame:
 
 
 _CANDLE_CACHE: dict[tuple[str, str], tuple[datetime, pd.DataFrame]] = {}
-
 
 def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5) -> pd.DataFrame:
     now_ist = datetime.now(IST)
@@ -641,7 +620,6 @@ def fetch_candles(client: SmartConnect, token: str, interval: str, days: int = 5
             return cached_df.copy()
     return pd.DataFrame()
 
-
 def send_previous_day_summary(client: SmartConnect):
     df_15m = fetch_candles(client, NIFTY_SPOT_TOKEN, "FIFTEEN_MINUTE", days=7)
     if df_15m.empty:
@@ -663,7 +641,6 @@ def send_previous_day_summary(client: SmartConnect):
         f"Low: {float(day_candles['low'].min()):.2f} | Close: {day_close:.2f} ({chg_pts:+.1f} | {chg_pct:+.2f}%)"
     )
 
-
 def get_india_vix(client: SmartConnect) -> float:
     for vix_tok in (INDIA_VIX_TOKEN, "99926009"):
         try:
@@ -674,7 +651,6 @@ def get_india_vix(client: SmartConnect) -> float:
         except Exception:
             pass
     return 15.0
-
 
 def _fetch_yahoo_quote(symbol: str) -> tuple[float | None, float | None]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol)}"
@@ -697,14 +673,12 @@ def _fetch_yahoo_quote(symbol: str) -> tuple[float | None, float | None]:
     except Exception:
         return None, None
 
-
 def _fmt_quote_line(label: str, symbol: str, unit: str = "") -> str:
     price, pct = _fetch_yahoo_quote(symbol)
     if price is None:
         return f"• {label}: N/A"
     pct_str = f" ({pct:+.2f}%)" if pct is not None else ""
     return f"• {label}: {price:.2f}{unit}{pct_str}"
-
 
 def build_global_and_metals_snapshot() -> str:
     lines = [
@@ -722,7 +696,6 @@ def build_global_and_metals_snapshot() -> str:
         _fmt_quote_line("USD / INR", "INR=X"),
     ]
     return "\n".join(lines)
-
 
 def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, sent_tags: set[str]):
     if not ENABLE_MORNING_BRIEF:
@@ -751,7 +724,6 @@ def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, 
     send_tg(msg, dedup_sec=3600.0)
     sent_tags.add(tag)
 
-
 def _append_shadow_oi_log(now_ist: datetime, side: str, status: str, reason: str):
     if not OI_SHADOW_LOG_FILE:
         return
@@ -764,7 +736,6 @@ def _append_shadow_oi_log(now_ist: datetime, side: str, status: str, reason: str
         if not exists:
             writer.writerow(["timestamp", "side", "status", "reason", "shadow_only", "reject_on_fallback"])
         writer.writerow([now_ist.strftime("%Y-%m-%d %H:%M:%S"), side, status, reason, int(OI_SHADOW_ONLY), int(REJECT_ON_OC_FALLBACK)])
-
 
 def fetch_normalized_option_chain(client: SmartConnect) -> tuple[list[dict], datetime | None]:
     try:
@@ -793,7 +764,6 @@ def fetch_normalized_option_chain(client: SmartConnect) -> tuple[list[dict], dat
     except Exception as exc:
         logger.debug(f"Normalized option chain fetch failed: {exc}")
         return [], None
-
 
 def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None) -> tuple[bool, str]:
     side = side.upper()
@@ -849,7 +819,6 @@ def check_oi_and_pcr(client: SmartConnect, side: str, spot: float | None = None)
     if OI_SHADOW_ONLY or not REJECT_ON_OC_FALLBACK:
         return True, "OI_FALLBACK_ALLOWED"
     return False, "REJECTED_OI_PCR:Fallback_Blocked"
-
 
 def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
     if nifty_df is None or nifty_df.empty or spot is None or not math.isfinite(float(spot)) or float(spot) <= 0:
@@ -1173,6 +1142,11 @@ def evaluate_entry_conditions(
     return None, f"Scan | Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f}"
 
 
+REQUIRE_NEXT_CANDLE_EMA_CONFIRM = True
+EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
+MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
+
+
 def _sync_regime_flip_state(
     day_state: dict,
     side_key: str,
@@ -1265,7 +1239,7 @@ def evaluate_ema_pullback_confirmation(
         if pending and pending.get("ema") != ema_label:
             pending = None
             s_state["pending"] = None
-        if near_ema and pending is None:
+        if near_ema:
             pending = {
                 "stage": stage,
                 "ema": ema_label,
@@ -1289,7 +1263,7 @@ def evaluate_ema_pullback_confirmation(
         if pending and pending.get("ema") != ema_label:
             pending = None
             s_state["pending"] = None
-        if near_ema and pending is None:
+        if near_ema:
             pending = {
                 "stage": stage,
                 "ema": ema_label,
@@ -1485,23 +1459,17 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
             elif isinstance(resp, str) and resp.strip():
                 order_id = resp.strip()
 
-            is_margin_reject = any(k in resp_str for k in ("insufficient", "margin", "fund"))
-            is_rejected = (
-                (isinstance(resp, dict) and resp.get("status") is False)
-                or (not order_id)
-                or ("reject" in resp_str)
+            is_rejected = (isinstance(resp, dict) and resp.get("status") is False) or (not order_id) or any(
+                k in resp_str for k in ("reject", "insufficient", "margin", "fund")
             )
             if is_rejected:
-                status_fail = "REJECTED_INSUFFICIENT_FUNDS" if is_margin_reject else "FAILED_LIVE"
-                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{reason} | {margin_note} | {resp}")
-                return False, status_fail
+                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note} | {resp}")
+                return False, "REJECTED_INSUFFICIENT_FUNDS"
             log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "EXECUTED_LIVE", f"{reason} | {oi_info} | {margin_note}".strip(" |"))
             return True, "EXECUTED_LIVE"
         except Exception as exc:
-            err_l = str(exc).lower()
-            status_fail = "REJECTED_INSUFFICIENT_FUNDS" if any(k in err_l for k in ("insufficient", "margin", "fund")) else "ORDER_ERROR"
-            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{exc} | {margin_note}")
-            return False, status_fail
+            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{exc} | {margin_note}")
+            return False, "REJECTED_INSUFFICIENT_FUNDS"
 
     if not has_sufficient_funds and not LOG_TRADE_EVEN_WITHOUT_FUNDS:
         log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note}")
@@ -1838,9 +1806,8 @@ def run_algo():
     send_scheduled_brief_if_due(client, start_now, sent_brief_tags)
 
     if client is None:
-        logger.error("Exiting with code 1 because SmartAPI client could not be initialized.")
-        globals()["_V2_EXIT_SENT"] = True
-        raise SystemExit(1)
+        logger.warning("Exiting because SmartAPI client could not be initialized.")
+        return
 
     saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = _restore_open_trade(saved_state.get("open_position"))
@@ -2198,6 +2165,7 @@ def run_algo():
             consecutive_errors += 1
             now_mono = time.monotonic()
 
+            if _is_t
             if _is_transient_api_error(exc):
                 backoff_s = min(max_backoff_sec, base_backoff_sec * (2 ** (consecutive_errors - 1)))
                 logger.warning(
@@ -2213,7 +2181,6 @@ def run_algo():
                 last_error_alert_ts = now_mono
                 _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
             time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
-            continue
 
         time.sleep(SCAN_INTERVAL_SEC)
 
