@@ -1316,7 +1316,8 @@ class ActiveOptionTrade:
 
         loss_pts = MAX_LOSS_INR / self.qty
         lock_pts = PROFIT_LOCK_INR / self.qty
-        locked_sl_pts = (PROFIT_LOCK_INR + PROFIT_LOCK_BUFFER_INR) / self.qty
+        lock_buf = globals().get("PROFIT_LOCK_BUFFER_INR", 0.0)
+        locked_sl_pts = (PROFIT_LOCK_INR + lock_buf) / self.qty
         target_pts = MAX_TARGET_INR / self.qty
 
         self.initial_sl_price = round(max(0.05, self.entry_price - loss_pts), 2)
@@ -1360,7 +1361,7 @@ class ActiveOptionTrade:
             cur_pct = ((ltp - self.entry_price) / self.entry_price) * 100.0
             if cur_pct > self.peak_pct:
                 self.peak_pct = round(cur_pct, 2)
-        if not USE_FIXED_INR_TARGETS:
+        if not globals().get("USE_FIXED_INR_TARGETS", False):
             return False
         min_lock_peak = globals().get("PROFIT_LOCK_MIN_PEAK_INR", PROFIT_LOCK_INR)
         if not self.profit_locked and ltp >= self.lock_trigger_price and self.peak_pnl >= min_lock_peak:
@@ -1381,8 +1382,9 @@ class ActiveOptionTrade:
         ltp = float(ltp)
         self.update_and_check_lock(ltp)
 
-        if (now_ist.hour, now_ist.minute) >= _HARD_SQ_OFF_HM:
-            return True, f"EOD Hard Square-Off ({_HARD_SQ_OFF_HM[0]:02d}:{_HARD_SQ_OFF_HM[1]:02d} IST)"
+        hard_sq_hm = globals().get("HARD_SQUARE_OFF_TIME", (15, 15))
+        if (now_ist.hour, now_ist.minute) >= hard_sq_hm:
+            return True, f"EOD Hard Square-Off ({hard_sq_hm[0]:02d}:{hard_sq_hm[1]:02d} IST)"
 
         if spot_ltp is not None and math.isfinite(float(spot_ltp)):
             hit_struct, struct_reason = check_structure_sl_exit(
@@ -1396,17 +1398,17 @@ class ActiveOptionTrade:
             if hit_struct:
                 return True, struct_reason
 
-        if USE_FIXED_INR_TARGETS:
+        if globals().get("USE_FIXED_INR_TARGETS", False):
             if ltp >= self.target_price:
                 return True, f"Target Hit ({ltp:.2f} >= {self.target_price:.2f})"
             if self.profit_locked and ltp <= self.sl_price:
                 return True, f"Profit Lock Hit ({ltp:.2f} <= {self.sl_price:.2f})"
             if (not self.profit_locked) and (ltp <= self.sl_price):
                 return True, f"SL Hit ({ltp:.2f} <= {self.sl_price:.2f})"
-        elif USE_FIXED_PCT_SL_EXIT and (not self.profit_locked) and (ltp <= self.sl_price):
+        elif globals().get("USE_FIXED_PCT_SL_EXIT", False) and (not self.profit_locked) and (ltp <= self.sl_price):
             return True, f"SL Hit ({ltp:.2f} <= {self.sl_price:.2f})"
 
-        if EXIT_ON_MACRO_FLIP and macro_trend:
+        if globals().get("EXIT_ON_MACRO_FLIP", True) and macro_trend:
             if self.side == "CE" and macro_trend == "BEARISH":
                 return True, "15m Macro Flipped BEARISH"
             if self.side == "PE" and macro_trend == "BULLISH":
@@ -1459,26 +1461,33 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
             elif isinstance(resp, str) and resp.strip():
                 order_id = resp.strip()
 
-            is_rejected = (isinstance(resp, dict) and resp.get("status") is False) or (not order_id) or any(
-                k in resp_str for k in ("reject", "insufficient", "margin", "fund")
+            is_margin_reject = any(k in resp_str for k in ("insufficient", "margin", "fund"))
+            is_rejected = (
+                (isinstance(resp, dict) and resp.get("status") is False)
+                or (not order_id)
+                or ("reject" in resp_str)
             )
             if is_rejected:
-                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note} | {resp}")
-                return False, "REJECTED_INSUFFICIENT_FUNDS"
+                status_fail = "REJECTED_INSUFFICIENT_FUNDS" if is_margin_reject else "FAILED_LIVE"
+                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{reason} | {margin_note} | {resp}")
+                return False, status_fail
             log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "EXECUTED_LIVE", f"{reason} | {oi_info} | {margin_note}".strip(" |"))
             return True, "EXECUTED_LIVE"
         except Exception as exc:
-            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{exc} | {margin_note}")
-            return False, "REJECTED_INSUFFICIENT_FUNDS"
+            err_l = str(exc).lower()
+            status_fail = "REJECTED_INSUFFICIENT_FUNDS" if any(k in err_l for k in ("insufficient", "margin", "fund")) else "ORDER_ERROR"
+            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{exc} | {margin_note}")
+            return False, status_fail
 
-    if not has_sufficient_funds and not LOG_TRADE_EVEN_WITHOUT_FUNDS:
+    if not has_sufficient_funds and not globals().get("LOG_TRADE_EVEN_WITHOUT_FUNDS", True):
         log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note}")
         return False, "REJECTED_INSUFFICIENT_FUNDS"
 
     status_tag = "PAPER_EXECUTED" if has_sufficient_funds else "PAPER_EXECUTED_NO_FUNDS"
     log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_tag, f"{reason} | {oi_info} | {margin_note}".strip(" |"))
     return True, status_tag
-    
+
+
 # =====================================================================
 # 6. MAIN ALGO LOOP
 # =====================================================================
@@ -1685,7 +1694,7 @@ def _send_4pm_eod_summary(
             logger.warning(f"4PM summary CSV read warning: {exc}")
 
         final_rejected = max(rejected_count, csv_rejected_rows)
-        safe_pnl = float(day_pnl) if _is_finite_num(day_pnl) else 0.0
+        safe_pnl = float(day_pnl) if math.isfinite(float(day_pnl)) else 0.0
         msg = (
             f"4:00 PM EOD Summary ({today_str})\n"
             f"Paper/Active Trades Taken: {trades_today} | Open Rows: {open_rows}\n"
@@ -1806,8 +1815,9 @@ def run_algo():
     send_scheduled_brief_if_due(client, start_now, sent_brief_tags)
 
     if client is None:
-        logger.warning("Exiting because SmartAPI client could not be initialized.")
-        return
+        logger.error("Exiting with code 1 because SmartAPI client could not be initialized.")
+        globals()["_V2_EXIT_SENT"] = True
+        raise SystemExit(1)
 
     saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = _restore_open_trade(saved_state.get("open_position"))
@@ -1828,7 +1838,8 @@ def run_algo():
     rejected_count = 0
     consec_losses = int(saved_state.get("consec_losses", 0) or 0)
     consec_wins = int(saved_state.get("consec_wins", 0) or 0)
-    day_pnl = float(saved_state.get("day_pnl", 0.0) or 0.0) if _is_finite_num(saved_state.get("day_pnl", 0.0)) else 0.0
+    raw_pnl = saved_state.get("day_pnl", 0.0)
+    day_pnl = float(raw_pnl) if (raw_pnl is not None and math.isfinite(float(raw_pnl))) else 0.0
     halted_reason: str | None = saved_state.get("halted_reason")
     last_hb = datetime.now(IST) - timedelta(minutes=HEARTBEAT_MINUTES)
     last_status = "Initializing..."
@@ -1839,6 +1850,8 @@ def run_algo():
     base_backoff_sec = 3.0
     max_backoff_sec = 60.0
     max_retries_before_alert = 5
+    count_be_as_loss = bool(globals().get("COUNT_BE_AS_LOSS", False))
+    log_without_funds = bool(globals().get("LOG_TRADE_EVEN_WITHOUT_FUNDS", True))
 
     while True:
         now = datetime.now(IST)
@@ -1915,7 +1928,7 @@ def run_algo():
                 if should_exit and eval_reason:
                     exit_reason = eval_reason
                     if "Profit Lock Hit" in eval_reason:
-                        outcome = "WIN" if not COUNT_BE_AS_LOSS else ("LOSS" if ltp < trade.entry_price else "WIN")
+                        outcome = "WIN" if not count_be_as_loss else ("LOSS" if ltp < trade.entry_price else "WIN")
                     elif "Target Hit" in eval_reason or "STRUCTURE_TARGET_" in eval_reason:
                         outcome = "WIN"
                     elif "SL Hit" in eval_reason or "STRUCTURE_SL_" in eval_reason:
@@ -1931,7 +1944,8 @@ def run_algo():
 
                 if exit_reason:
                     pnl = trade.unrealized_pnl(ltp)
-                    day_pnl = round(day_pnl + (pnl if _is_finite_num(pnl) else 0.0), 2)
+                    pnl_safe = float(pnl) if (pnl is not None and math.isfinite(float(pnl))) else 0.0
+                    day_pnl = round(day_pnl + pnl_safe, 2)
 
                     if "SL Hit" in exit_reason or "STRUCTURE_SL_" in exit_reason:
                         last_sl_symbol = trade.symbol
@@ -2086,8 +2100,9 @@ def run_algo():
                             else:
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
+                                cooldown_min = globals().get("SAME_STRIKE_COOLDOWN_MIN", COOLDOWN_MINUTES)
                                 same_sl_rem = (
-                                    (SAME_STRIKE_COOLDOWN_MIN * 60.0 - (now - last_sl_time).total_seconds()) / 60.0
+                                    (cooldown_min * 60.0 - (now - last_sl_time).total_seconds()) / 60.0
                                     if (last_sl_time is not None and last_sl_symbol == sym)
                                     else 0.0
                                 )
@@ -2146,7 +2161,7 @@ def run_algo():
                                     )
                                 else:
                                     rejected_count += 1
-                                    if LOG_TRADE_EVEN_WITHOUT_FUNDS:
+                                    if log_without_funds:
                                         last_status = f"{side} {sym} -> {status_tag} (logged in {ORDERS_BOOK_FILE})"
 
             consecutive_errors = 0
@@ -2161,7 +2176,7 @@ def run_algo():
                 )
                 last_hb = now
 
-      except Exception as exc:
+        except Exception as exc:
             consecutive_errors += 1
             now_mono = time.monotonic()
 
@@ -2181,6 +2196,9 @@ def run_algo():
                 _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
             time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
             continue
+
+        time.sleep(SCAN_INTERVAL_SEC)
+
 
 if __name__ == "__main__":
     run_algo()
