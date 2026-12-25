@@ -135,7 +135,7 @@ PULLBACK_EMA_TOL_PCT = 0.45
 MAX_CANDLE_RANGE_PCT = 0.75
 SIGNAL_TIMEFRAME = "FIVE_MINUTE"
 
-# Indicator & Market Filters (Regime-Adjusted RSI/ROC + EMA Merge Block)
+# Indicator & Market Filters
 EMA_FAST = 9
 EMA_SLOW = 21
 EMA_MIN_SPREAD_PTS = float(_get_env_clean("EMA_MERGE_MAX_SPREAD_PTS", default="12.0"))
@@ -176,7 +176,7 @@ VIX_MAX = 24.0
 PCR_CE_MIN = 0.70
 PCR_PE_MAX = 1.30
 
-# Risk & Exit Rules (Primary: Pullback Candle Structure SL; Fixed % Disabled)
+# Risk & Exit Rules
 USE_STRUCTURE_SL = True
 USE_FIXED_PCT_SL_EXIT = False
 USE_FIXED_INR_TARGETS = False
@@ -202,7 +202,7 @@ MAX_CONSECUTIVE_WINS = 3
 FULL_DAY_HALT_ON_CB = False
 CB_COOLDOWN_MINUTES = 30
 
-# Sequential EMA Pullback Confirmation Constants (1st: 9 EMA, 2nd+: 21 EMA)
+# Sequential EMA Pullback Confirmation Constants
 REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_bool("REQUIRE_NEXT_CANDLE_EMA_CONFIRM", default=True)
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
@@ -360,15 +360,17 @@ def format_square_off_label() -> str:
 # =====================================================================
 # 2. LOGGING, BOOK WRAPPERS & TELEGRAM
 # =====================================================================
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8"),
-    ],
-)
 logger = logging.getLogger("NiftyAutoITMAlgoV2")
+if not logger.handlers:
+    logger.setLevel(logging.INFO)
+    _formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+    _stream_handler = logging.StreamHandler()
+    _stream_handler.setFormatter(_formatter)
+    _file_handler = logging.FileHandler("nifty_auto_itm_algo_v2.log", mode="a", encoding="utf-8")
+    _file_handler.setFormatter(_formatter)
+    logger.addHandler(_stream_handler)
+    logger.addHandler(_file_handler)
+    logger.propagate = False
 
 
 def _fallback_is_after_eod_cutoff(now_ist: datetime | None = None) -> bool:
