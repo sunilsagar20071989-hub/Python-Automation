@@ -2161,11 +2161,10 @@ def run_algo():
                 )
                 last_hb = now
 
-        except Exception as exc:
+       except Exception as exc:
             consecutive_errors += 1
             now_mono = time.monotonic()
 
-            if _is_t
             if _is_transient_api_error(exc):
                 backoff_s = min(max_backoff_sec, base_backoff_sec * (2 ** (consecutive_errors - 1)))
                 logger.warning(
@@ -2181,8 +2180,7 @@ def run_algo():
                 last_error_alert_ts = now_mono
                 _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
             time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
-
-        time.sleep(SCAN_INTERVAL_SEC)
+            continue
 
 
 if __name__ == "__main__":
