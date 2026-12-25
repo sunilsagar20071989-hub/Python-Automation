@@ -2161,7 +2161,7 @@ def run_algo():
                 )
                 last_hb = now
 
-       except Exception as exc:
+      except Exception as exc:
             consecutive_errors += 1
             now_mono = time.monotonic()
 
@@ -2181,7 +2181,6 @@ def run_algo():
                 _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
             time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
             continue
-
 
 if __name__ == "__main__":
     run_algo()
