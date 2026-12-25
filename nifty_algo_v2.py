@@ -417,6 +417,7 @@ def send_tg(msg: str, dedup_sec: float = 90.0):
 
 print(f"V2_TOP_LEVEL_HIT | token_len={len(TELEGRAM_BOT_TOKEN)} | chat_id={TELEGRAM_CHAT_ID}", flush=True)
 
+_V2_EXIT_SENT = False
 
 try:
     from nifty_v2_books_and_summary import (
@@ -432,7 +433,6 @@ try:
         _v2_is_after_eod_cutoff = _fallback_is_after_eod_cutoff
 
     _v2_init_books()
-    _V2_EXIT_SENT = False
 
     def _v2_on_exit() -> None:
         global _V2_EXIT_SENT
@@ -1171,11 +1171,6 @@ def evaluate_entry_conditions(
     return None, f"Scan | Spot:{spot:.1f} 9EMA:{ema9:.1f} 21EMA:{ema21:.1f} | RSI:{rsi_val:.1f} | ROC:{roc_val:+.2f}"
 
 
-REQUIRE_NEXT_CANDLE_EMA_CONFIRM = True
-EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
-MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
-
-
 def _sync_regime_flip_state(
     day_state: dict,
     side_key: str,
@@ -1268,7 +1263,7 @@ def evaluate_ema_pullback_confirmation(
         if pending and pending.get("ema") != ema_label:
             pending = None
             s_state["pending"] = None
-        if near_ema:
+        if near_ema and pending is None:
             pending = {
                 "stage": stage,
                 "ema": ema_label,
@@ -1292,7 +1287,7 @@ def evaluate_ema_pullback_confirmation(
         if pending and pending.get("ema") != ema_label:
             pending = None
             s_state["pending"] = None
-        if near_ema:
+        if near_ema and pending is None:
             pending = {
                 "stage": stage,
                 "ema": ema_label,
@@ -1488,17 +1483,23 @@ def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_
             elif isinstance(resp, str) and resp.strip():
                 order_id = resp.strip()
 
-            is_rejected = (isinstance(resp, dict) and resp.get("status") is False) or (not order_id) or any(
-                k in resp_str for k in ("reject", "insufficient", "margin", "fund")
+            is_margin_reject = any(k in resp_str for k in ("insufficient", "margin", "fund"))
+            is_rejected = (
+                (isinstance(resp, dict) and resp.get("status") is False)
+                or (not order_id)
+                or ("reject" in resp_str)
             )
             if is_rejected:
-                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note} | {resp}")
-                return False, "REJECTED_INSUFFICIENT_FUNDS"
+                status_fail = "REJECTED_INSUFFICIENT_FUNDS" if is_margin_reject else "FAILED_LIVE"
+                log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{reason} | {margin_note} | {resp}")
+                return False, status_fail
             log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "EXECUTED_LIVE", f"{reason} | {oi_info} | {margin_note}".strip(" |"))
             return True, "EXECUTED_LIVE"
         except Exception as exc:
-            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{exc} | {margin_note}")
-            return False, "REJECTED_INSUFFICIENT_FUNDS"
+            err_l = str(exc).lower()
+            status_fail = "REJECTED_INSUFFICIENT_FUNDS" if any(k in err_l for k in ("insufficient", "margin", "fund")) else "ORDER_ERROR"
+            log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, status_fail, f"{exc} | {margin_note}")
+            return False, status_fail
 
     if not has_sufficient_funds and not LOG_TRADE_EVEN_WITHOUT_FUNDS:
         log_v2_order(now_ist, symbol, side, "BUY", entry_prem, qty, "REJECTED_INSUFFICIENT_FUNDS", f"{reason} | {margin_note}")
@@ -1835,8 +1836,9 @@ def run_algo():
     send_scheduled_brief_if_due(client, start_now, sent_brief_tags)
 
     if client is None:
-        logger.warning("Exiting because SmartAPI client could not be initialized.")
-        return
+        logger.error("Exiting with code 1 because SmartAPI client could not be initialized.")
+        globals()["_V2_EXIT_SENT"] = True
+        raise SystemExit(1)
 
     saved_state = load_algo_state(today_init_str)
     trade: ActiveOptionTrade | None = _restore_open_trade(saved_state.get("open_position"))
@@ -2209,6 +2211,7 @@ def run_algo():
                 last_error_alert_ts = now_mono
                 _safe_send_tg(f"Algo Loop Error (#{consecutive_errors}): {exc}")
             time.sleep(min(max_backoff_sec, base_backoff_sec * consecutive_errors))
+            continue
 
         time.sleep(SCAN_INTERVAL_SEC)
 
