@@ -6,8 +6,7 @@ concurrency:
 
 on:
   schedule:
-    # 03:15 UTC = 08:45 IST (Morning Brief), 03:55 UTC = 09:25 IST, 11:00 UTC = 16:30 IST (Close Market EOD)
-    - cron: "15 3 * * 1-5"
+    # 03:55 UTC = 09:25 IST, 11:00 UTC = 16:30 IST (Close Market EOD)
     - cron: "55 3 * * 1-5"
     - cron: "0 11 * * 1-5"
   workflow_dispatch:
@@ -49,6 +48,9 @@ jobs:
       OI_SHADOW_ONLY: ${{ github.event.inputs.oi_shadow_only || 'true' }}
       REJECT_ON_OC_FALLBACK: ${{ github.event.inputs.reject_on_oc_fallback || 'true' }}
       STRICT_RSI_ROC_GATES: ${{ github.event.inputs.strict_rsi_roc_gates || 'true' }}
+      USE_STRUCTURE_RR_TARGET: "true"
+      STRUCTURE_RR_TARGET: "1.5"
+      DAILY_MAX_LOSS_INR: "2500"
       OC_MAX_AGE_SEC: "180.0"
       EMA_MERGE_MAX_SPREAD_PTS: "8.0"
       ROC_MIN_ABS_BUFFER: "0.05"
@@ -67,6 +69,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
