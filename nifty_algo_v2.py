@@ -451,12 +451,12 @@ def send_tg(msg: str, dedup_sec: float = 90.0):
             r.raise_for_status()
             sent_any = True
         except requests.RequestException as exc:
-            logger.error(f"Telegram send error: {exc}")
+            # error message mein URL ke saath token aata hai, use chhupao
+            logger.error(f"Telegram send error: {str(exc).replace(TELEGRAM_BOT_TOKEN, '***')}")
     if sent_any:
         _TG_SEEN_HASHES[digest] = now_mono
 
 
-print(f"V2_TOP_LEVEL_HIT | token_len={len(TELEGRAM_BOT_TOKEN)} | chat_id={TELEGRAM_CHAT_ID}", flush=True)
 
 
 try:
