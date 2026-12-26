@@ -303,7 +303,9 @@ def record_trade_book(
     en_ts = _to_ist(entry_time)
     ep = _to_float(entry_price, 0.0)
     xp = _to_float(exit_price, 0.0)
-    pnl_pct = round(((xp - ep) / ep) * 100.0, 2) if ep > 0 else 0.0
+    # pnl net (kharch ke baad) aata hai, isliye percentage bhi net
+    invested = ep * _to_int(qty, 0)
+    pnl_pct = round((_to_float(pnl, 0.0) / invested) * 100.0, 2) if invested > 0 else 0.0
 
     row = {
         "entry_time": en_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -530,6 +532,12 @@ def build_summary(
     day_pnl = trades_pnl if has_day_trades_file_rows else fifo_pnl
     completed_trades_day = max(completed_trades_day, fifo_closed, int(len(t_day_df)))
 
+    cost_line = ""
+    if has_day_trades_file_rows and {"entry_price", "exit_price", "qty"}.issubset(t_day_df.columns):
+        num = t_day_df[["entry_price", "exit_price", "qty"]].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        gross = round(float(((num["exit_price"] - num["entry_price"]) * num["qty"]).sum()), 2)
+        cost_line = f"Gross: Rs {gross:+.2f} | Costs+Slippage: Rs {gross - trades_pnl:.2f}\n"
+
     day_label = f"{effective_day} (Last Active)" if showing_fallback else effective_day
     return (
         f"EOD Summary ({day_label}) | Generated {now_ist.strftime('%H:%M')} IST\n"
@@ -537,6 +545,7 @@ def build_summary(
         f"Paper Trades (Day): {paper_trades_day}\n"
         f"Completed Trades (Day): {completed_trades_day}\n"
         f"Rejected Orders (Day): {rejected_day}\n"
+        f"{cost_line}"
         f"Day PnL: Rs {day_pnl:+.2f} | Book All-Time ({all_time_trades} trades): Rs {all_time_pnl:+.2f}"
         f"{footer_note}"
     )
