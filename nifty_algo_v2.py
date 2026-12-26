@@ -584,8 +584,18 @@ def connect_smartapi() -> SmartConnect:
     except TypeError:
         client = SmartConnect(api_key=API_KEY)
 
-    totp_code = pyotp.TOTP(TOTP_SECRET).now()
-    session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
+    # Network timeout par login dobara try karo (har baar naya TOTP)
+    for attempt in range(1, 6):
+        try:
+            totp_code = pyotp.TOTP(TOTP_SECRET).now()
+            session = safe_api_call(client.generateSession, CLIENT_CODE, MPIN, totp_code)
+            break
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt == 5:
+                raise
+            wait_sec = 30 * attempt
+            logger.warning(f"Login attempt {attempt}/5 failed: {exc} | retry in {wait_sec}s")
+            time.sleep(wait_sec)
     if not session or not session.get("status"):
         raise RuntimeError(f"SmartAPI login failed: {session}")
     verify_smartapi_link(client, session)
