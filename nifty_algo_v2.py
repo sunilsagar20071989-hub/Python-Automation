@@ -205,6 +205,60 @@ REQUIRE_NEXT_CANDLE_EMA_CONFIRM = _get_env_bool("REQUIRE_NEXT_CANDLE_EMA_CONFIRM
 EMA_TOUCH_TOL_PTS = float(_get_env_clean("EMA_TOUCH_TOL_PTS", default="15.0"))
 MAX_EMA_PULLBACK_TRADES_PER_SIDE = MAX_DAILY_TRADES
 
+# Pending pullback kitni candles tak valid rahega (1 = sirf agli candle)
+PENDING_MAX_CANDLES = int(_get_env_clean("PENDING_MAX_CANDLES", default="2"))
+
+# Trading costs (Dec 2026 estimate; broker ke contract note se milao)
+BROKERAGE_PER_ORDER = float(_get_env_clean("BROKERAGE_PER_ORDER", default="20"))
+STT_SELL_PCT = 0.15
+EXCHANGE_TXN_PCT = 0.03553
+SEBI_FEE_PCT = 0.0001
+STAMP_BUY_PCT = 0.003
+GST_PCT = 18.0
+SLIPPAGE_PTS_PER_SIDE = float(_get_env_clean("SLIPPAGE_PTS_PER_SIDE", default="0.5"))
+
+
+def estimate_trade_costs(entry_price: float, exit_price: float, qty: int) -> float:
+    """Ek round trip (BUY + SELL) ka andaazan kharcha + slippage, Rs mein."""
+    buy_val = float(entry_price) * qty
+    sell_val = float(exit_price) * qty
+    turnover = buy_val + sell_val
+    brokerage = 2 * BROKERAGE_PER_ORDER
+    txn = turnover * EXCHANGE_TXN_PCT / 100.0
+    sebi = turnover * SEBI_FEE_PCT / 100.0
+    stt = sell_val * STT_SELL_PCT / 100.0
+    stamp = buy_val * STAMP_BUY_PCT / 100.0
+    gst = (brokerage + txn + sebi) * GST_PCT / 100.0
+    slippage = 2 * SLIPPAGE_PTS_PER_SIDE * qty
+    return round(brokerage + txn + sebi + stt + stamp + gst + slippage, 2)
+
+
+# Din ka maximum net loss (Rs). Isse zyada hone par nayi entry band
+DAILY_MAX_LOSS_INR = float(_get_env_clean("DAILY_MAX_LOSS_INR", default="2500"))
+# Signal candle isse purani ho to entry nahi (seconds)
+MAX_CANDLE_AGE_SEC = float(_get_env_clean("MAX_CANDLE_AGE_SEC", default="600"))
+
+# NSE F&O weekday holidays 2027 (circular FAOP78112). Har saal update karo.
+NSE_HOLIDAYS = {
+    "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14",
+    "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16", "2027-10-29",
+}
+# Achanak ghoshit holiday: env NSE_EXTRA_HOLIDAYS="2027-01-15,2027-02-01"
+NSE_HOLIDAYS |= {d.strip() for d in _get_env_clean("NSE_EXTRA_HOLIDAYS").split(",") if d.strip()}
+
+
+def is_trading_day(dt: datetime) -> bool:
+    return dt.weekday() < 5 and dt.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
+
+
+def candle_age_sec(df: pd.DataFrame, now_ist: datetime) -> float:
+    if df is None or df.empty:
+        return float("inf")
+    ts = pd.Timestamp(df.iloc[-1]["timestamp"])
+    ts = ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
+    return (pd.Timestamp(now_ist) - ts).total_seconds()
+
+
 def get_rsi_roc_thresholds(regime: str = "TREND_STRONG") -> dict:
     key = (regime or "TREND_STRONG").strip().upper()
     return REGIME_RSI_BANDS.get(
@@ -650,7 +704,7 @@ def get_india_vix(client: SmartConnect) -> float:
                 return float(val)
         except Exception:
             pass
-    return 15.0
+    return float("nan")
 
 def _fetch_yahoo_quote(symbol: str) -> tuple[float | None, float | None]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol)}"
@@ -701,7 +755,7 @@ def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, 
     if not ENABLE_MORNING_BRIEF:
         return
     ist_dt = now_ist.astimezone(IST) if getattr(now_ist, "tzinfo", None) else IST.localize(now_ist)
-    if ist_dt.weekday() >= 5:
+    if not is_trading_day(ist_dt):
         return
 
     hm = (ist_dt.hour, ist_dt.minute)
@@ -712,7 +766,7 @@ def send_scheduled_brief_if_due(client: SmartConnect | None, now_ist: datetime, 
     if tag in sent_tags:
         return
 
-    vix_val = get_india_vix(client) if client is not None else 15.0
+    vix_val = get_india_vix(client) if client is not None else float("nan")
     snap_block = build_global_and_metals_snapshot()
     msg = (
         f"08:45 AM MORNING BRIEF ({ist_dt.strftime('%d-%b-%Y %H:%M IST')})\n"
@@ -868,6 +922,8 @@ def select_itm_060_contract(nifty_df: pd.DataFrame, spot: float, side: str):
         "chosen_strike": int(round(float(chosen["strike_pts"]))),
         "itm_depth_pts": float(chosen["itm_depth_pts"]),
         "expiry": nearest_exp.strftime("%d%b%Y").upper(),
+        "lot_size": int(pd.to_numeric(chosen.get("lotsize"), errors="coerce"))
+        if pd.notna(pd.to_numeric(chosen.get("lotsize"), errors="coerce")) else 0,
     }    
     
 # =====================================================================
@@ -1224,6 +1280,12 @@ def evaluate_ema_pullback_confirmation(
     c_low = float(conf_c["low"])
     c_close = float(conf_c["close"])
 
+    touch_ts = pd.to_datetime(touch_c["timestamp"])
+    conf_ts = pd.to_datetime(conf_c["timestamp"])
+    old = s_state.get("pending")
+    if old and (conf_ts - old["touch_ts"]) > timedelta(minutes=5 * PENDING_MAX_CANDLES):
+        s_state["pending"] = None
+
     stage = int(s_state["trades"]) + 1
     force_flip_21 = bool(s_state.get("flip_21ema_pending", False))
     use_21_ema = force_flip_21 or (stage > 1)
@@ -1244,6 +1306,7 @@ def evaluate_ema_pullback_confirmation(
                 "stage": stage,
                 "ema": ema_label,
                 "mode": mode_label,
+                "touch_ts": touch_ts,
                 "level_low": t_low,
                 "sl_high": t_high,
             }
@@ -1268,6 +1331,7 @@ def evaluate_ema_pullback_confirmation(
                 "stage": stage,
                 "ema": ema_label,
                 "mode": mode_label,
+                "touch_ts": touch_ts,
                 "level_high": t_high,
                 "sl_low": t_low,
             }
@@ -1332,6 +1396,7 @@ class ActiveOptionTrade:
         self.peak_price = float(self.entry_price)
         self.peak_pnl = 0.0
         self.peak_pct = 0.0
+        self.last_ltp: float | None = None
 
     def to_state_dict(self) -> dict:
         return {
@@ -1420,7 +1485,7 @@ class ActiveOptionTrade:
         return False, ""
 
 
-def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float) -> float:
+def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallback: float | None) -> float | None:
     try:
         q = safe_api_call(client.ltpData, exchange, symbol, token)
         ltp = (q or {}).get("data", {}).get("ltp")
@@ -1428,7 +1493,7 @@ def get_ltp(client: SmartConnect, exchange: str, symbol: str, token: str, fallba
             return float(ltp)
     except Exception:
         pass
-    return float(fallback)
+    return float(fallback) if fallback is not None else None
 
 
 def submit_order_with_book_tracking(client, now_ist, symbol, token, side, entry_prem, qty, reason, oi_info):
@@ -1636,7 +1701,7 @@ def _send_4pm_eod_summary(
     now_ist = now.astimezone(IST) if getattr(now, "tzinfo", None) else now.replace(tzinfo=IST)
 
     if not force_send:
-        if now_ist.weekday() >= 5:
+        if not is_trading_day(now_ist):
             return
         cutoff_hm = globals().get("MARKET_CLOSE_TIME", (15, 25))
         if (now_ist.hour, now_ist.minute) < cutoff_hm:
@@ -1804,7 +1869,7 @@ def run_algo():
     nifty_df = pd.DataFrame()
     try:
         client = connect_smartapi()
-        if start_now.weekday() < 5 and (8, 30) <= (start_now.hour, start_now.minute) <= (15, 30):
+        if is_trading_day(start_now) and (8, 30) <= (start_now.hour, start_now.minute) <= (15, 30):
             send_previous_day_summary(client)
         nifty_df = load_nifty_options_master()
     except Exception as exc:
@@ -1884,7 +1949,7 @@ def run_algo():
         sq_off_dt = now.replace(hour=SQUARE_OFF_TIME[0], minute=SQUARE_OFF_TIME[1], second=0, microsecond=0)
         hard_sq_dt = now.replace(hour=hard_sq_off_hm[0], minute=hard_sq_off_hm[1], second=0, microsecond=0)
 
-        is_closed = (now.weekday() >= 5) or not (m_open <= now <= m_close)
+        is_closed = (not is_trading_day(now)) or not (m_open <= now <= m_close)
         if is_closed:
             _send_4pm_eod_summary(now, eod_summary_state, rejected_count, trades_today, day_pnl, force_send=False)
             save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, _serialize_open_trade(trade))
@@ -1909,7 +1974,11 @@ def run_algo():
             spot_ltp = get_ltp(client, NIFTY_EXCHANGE, "Nifty 50", NIFTY_SPOT_TOKEN, spot_fallback)
 
             if trade is not None:
-                ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, trade.entry_price)
+                live_ltp = get_ltp(client, OPTION_EXCHANGE, trade.symbol, trade.token, None)
+                if live_ltp is not None:
+                    trade.last_ltp = live_ltp
+                # Exit conditions spot/time par bhi chalti hain, isliye check hamesha hota hai
+                ltp = trade.last_ltp if trade.last_ltp is not None else trade.entry_price
                 should_exit, eval_reason = trade.evaluate_exit(
                     ltp, now, macro_trend=macro_15m, spot_ltp=spot_ltp
                 )
@@ -1942,8 +2011,20 @@ def run_algo():
                     exit_reason = sq_off_label
                     outcome = "WIN" if ltp > trade.entry_price else ("LOSS" if ltp < trade.entry_price else "FLAT")
 
+                if exit_reason and live_ltp is None:
+                    # Square-off ke baad aakhri asli LTP chalega; usse pehle agle scan mein retry
+                    if now >= sq_off_dt and trade.last_ltp is not None:
+                        exit_reason = f"{exit_reason} [STALE_LTP]"
+                    else:
+                        logger.warning(f"Exit pending ({exit_reason}): no LTP for {trade.symbol}")
+                        _safe_send_tg(f"Exit pending, LTP nahi mila: {trade.symbol}\n{exit_reason}")
+                        exit_reason = None
+
                 if exit_reason:
-                    pnl = trade.unrealized_pnl(ltp)
+                    gross_pnl = trade.unrealized_pnl(ltp)
+                    costs = estimate_trade_costs(trade.entry_price, ltp, trade.qty)
+                    pnl = round(gross_pnl - costs, 2)
+                    outcome = "WIN" if pnl > 0 else ("LOSS" if pnl < 0 else "FLAT")
                     pnl_safe = float(pnl) if (pnl is not None and math.isfinite(float(pnl))) else 0.0
                     day_pnl = round(day_pnl + pnl_safe, 2)
 
@@ -1973,7 +2054,7 @@ def run_algo():
                     try:
                         log_v2_order(
                             now, trade.symbol, trade.side, "SELL_EXIT", ltp, trade.qty,
-                            status=f"RECORDED_{trade.mode_tag}", notes=f"{exit_reason} | PnL:{pnl:.2f}"
+                            status=f"RECORDED_{trade.mode_tag}", notes=f"{exit_reason} | Gross:{gross_pnl:.2f} | Costs:{costs:.2f} | Net:{pnl:.2f}"
                         )
                     except Exception as book_exc:
                         logger.error(f"Exit order book log error: {book_exc}")
@@ -1990,7 +2071,8 @@ def run_algo():
                         f"EXIT ({trade.side}) {trade.symbol} [{trade.mode_tag}]\n"
                         f"Reason: {exit_reason}\n"
                         f"Entry: {trade.entry_price:.2f} -> Exit: {ltp:.2f}\n"
-                        f"PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
+                        f"Gross: Rs {gross_pnl:.2f} | Costs: Rs {costs:.2f}\n"
+                        f"Net PnL: Rs {pnl:.2f} | Day PnL: Rs {day_pnl:.2f}\n"
                         f"Streak: {consec_wins}W / {consec_losses}L | Halted: {halted_reason or 'No'}"
                     )
 
@@ -2010,6 +2092,13 @@ def run_algo():
                     else 0.0
                 )
 
+                if not halted_reason and day_pnl <= -DAILY_MAX_LOSS_INR:
+                    halted_reason = f"Daily max loss hit (Rs {day_pnl:.2f})"
+                    _safe_send_tg(f"Trading halted: {halted_reason}")
+                    save_algo_state(now, trades_today, consec_wins, consec_losses, day_pnl, halted_reason, None)
+
+                data_age = candle_age_sec(df_sig, now)
+
                 if halted_reason:
                     last_status = f"HALTED ({halted_reason})"
                 elif cb_rem > 0:
@@ -2025,6 +2114,8 @@ def run_algo():
                 elif trades_today >= MAX_DAILY_TRADES:
                     halted_reason = f"Max {MAX_DAILY_TRADES} daily trades reached"
                     last_status = halted_reason
+                elif data_age > MAX_CANDLE_AGE_SEC:
+                    last_status = f"Stale candle data ({data_age:.0f}s old), entry skipped"
                 else:
                     side, reason = evaluate_entry_conditions(df_15m, df_sig, vix, now)
                     last_status = reason
@@ -2054,7 +2145,9 @@ def run_algo():
                             continue
 
                         struct_info = detect_pullback_candle_structure(
-                            df_sig, side, ema_col="ema_21" if "21EMA" in pb_reason else "ema_9"
+                            ind_sig.iloc[:-1] if USE_CLOSED_SIGNAL_CANDLE else ind_sig,
+                            side,
+                            ema_col="ema_21" if "21EMA" in pb_reason else "ema_9",
                         )
                         if struct_info is not None:
                             last_candle_sl_ref = float(struct_info["structure_sl_spot"])
@@ -2098,6 +2191,12 @@ def run_algo():
                                     no_contract_last_alert[nc_key] = now_mono
                                     _safe_send_tg(f"Signal {side} at {spot:.1f}, par strict 100-200pt ITM contract nahi mila.")
                             else:
+                                lot_size = contract.get("lot_size") or 0
+                                if lot_size <= 0:
+                                    logger.warning(f"Lot size missing in scrip master, using {LOT_QTY}")
+                                    lot_size = LOT_QTY
+                                lots = 1 if "200EMA_CAP" in reason else LOTS_PER_TRADE
+                                trade_qty = lot_size * lots
                                 sym = contract["symbol"]
                                 tok = str(contract["token"])
                                 cooldown_min = globals().get("SAME_STRIKE_COOLDOWN_MIN", COOLDOWN_MINUTES)
@@ -2119,8 +2218,16 @@ def run_algo():
                                     time.sleep(SCAN_INTERVAL_SEC)
                                     continue
 
-                                fallback_prem = 165.0 if side == "CE" else 160.0
-                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, fallback_prem)
+                                entry_prem = get_ltp(client, OPTION_EXCHANGE, sym, tok, None)
+                                if entry_prem is None:
+                                    rejected_count += 1
+                                    log_v2_order(
+                                        now, sym, side, "BUY", 0.0, trade_qty,
+                                        status="REJECTED_NO_LTP", notes=f"Option LTP nahi mila | {reason}"
+                                    )
+                                    logger.warning(f"Entry skipped: no LTP for {sym}")
+                                    time.sleep(SCAN_INTERVAL_SEC)
+                                    continue
 
                                 accepted, status_tag = submit_order_with_book_tracking(
                                     client, now, sym, tok, side, entry_prem, trade_qty, reason, oi_info
@@ -2132,6 +2239,12 @@ def run_algo():
                                     ema_pullback_state[day_key]["last_side"] = side
 
                                     struct_tgt = struct_info.get("target_spot") if struct_info else None
+                                    # struct_info na mile tab bhi target SL ki doori se banao
+                                    if struct_tgt is None and USE_STRUCTURE_RR_TARGET and last_candle_sl_ref is not None:
+                                        direction = 1 if side == "CE" else -1
+                                        risk_pts = (spot - last_candle_sl_ref) * direction
+                                        if risk_pts > 0:
+                                            struct_tgt = round(spot + direction * risk_pts * STRUCTURE_RR_TARGET, 2)
                                     trade = ActiveOptionTrade(
                                         sym,
                                         tok,
