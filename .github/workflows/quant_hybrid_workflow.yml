@@ -65,5 +65,10 @@ jobs:
                   f.write(cleaned)
           "
 
+      - name: Check network connectivity (Linux)
+        run: |
+          curl -I --max-time 15 https://query1.finance.yahoo.com || true
+          python -c "import socket; s=socket.create_connection(('apiconnect.angelone.in', 443), timeout=10); print('ANGEL_443_OK'); s.close()" || echo "ANGEL_443_BLOCKED_OR_TIMEOUT"
+
       - name: Execute Master Screener Engine
         run: python quant_hybrid_engine.py
